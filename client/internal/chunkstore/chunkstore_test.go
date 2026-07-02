@@ -314,6 +314,32 @@ func TestSchemaTooNew(t *testing.T) {
 	}
 }
 
+// TestSchemaMismatchOlder checks an older, incompatible database is rejected rather than
+// silently accepted and then failing on the first missing-column query — the pre-release
+// no-migrations contract, which protects an existing node from a confusing brick.
+func TestSchemaMismatchOlder(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := storage.Open(storage.Options{Path: filepath.Join(dir, "idx.db"), MaxOpenConns: 4})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	s, err := Open(Options{DB: db, BlobDir: filepath.Join(dir, "blobs")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = s.Close()
+
+	if _, err := db.Exec(ctx, `UPDATE meta SET value = ? WHERE key = 'schema_version'`, SchemaVersion-1); err != nil {
+		t.Fatalf("lower version: %v", err)
+	}
+	if _, err := Open(Options{DB: db, BlobDir: filepath.Join(dir, "blobs")}); !errors.Is(err, ErrSchemaMismatch) {
+		t.Fatalf("Open err = %v, want ErrSchemaMismatch", err)
+	}
+}
+
 func TestZeroKeyRejected(t *testing.T) {
 	s, _ := newStore(t, 0)
 	if _, err := s.Put(context.Background(), FolderContext{Encrypted: true}, []byte("x")); !errors.Is(err, ErrZeroKey) {

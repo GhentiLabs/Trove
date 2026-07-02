@@ -46,39 +46,58 @@ func Chargeable(ctx context.Context, m *model.Store, cs *chunkstore.Store) (int6
 	return working + stored, nil
 }
 
-// fitSweepLead pushes the fit-loop sweep cutoff just past now, so a chunk that was
-// promoted then had its snapshot forgotten in this same pass (its last_seen equal to
-// now to the millisecond) is reclaimed immediately rather than lingering a full grace
-// period. Reachability, not grace, protects live chunks in the post-commit fit path.
-const fitSweepLead = time.Second
-
-// FitToQuota forgets retained snapshots oldest-first and reclaims their chunks until
-// the folder's physical usage fits its quota, returning the resulting usage. Run it
-// after a write to prune history the write pushed over the cap.
+// FitToQuota prunes history until the folder fits its quota, returning the resulting
+// size. An unlimited quota (<= 0) measures but never prunes.
 func FitToQuota(ctx context.Context, m *model.Store, cs *chunkstore.Store, now time.Time) (int64, error) {
-	return FitToTarget(ctx, m, cs, m.Quota(), now)
+	if q := m.Quota(); q > 0 {
+		return FitToTarget(ctx, m, cs, q, now)
+	}
+	return Chargeable(ctx, m, cs)
 }
 
-// FitToTarget forgets retained snapshots oldest-first and reclaims their chunks until
-// the folder's physical usage fits target bytes, returning the resulting usage. A
-// target <= 0 is treated as unlimited. It measures Chargeable and sweeps after each
-// forget so superseded history is reclaimed at once, and never evicts current files, so
-// it returns ErrQuotaExceeded when current data alone still exceeds target. Callers use
-// a target below the quota to leave headroom for data about to be pulled. Call it only
-// from a folder's serialized post-commit path: the sweep reclaims any unreachable chunk
-// regardless of age, which is safe there because every just-committed chunk is already
-// referenced (reachability protects it) and any current-data chunk is re-derivable from
-// its working file.
+// FitToTarget frees dead storage, then forgets retained snapshots oldest-first until the
+// folder's real on-disk size fits target bytes, returning the resulting size. It never
+// evicts current files, and never forgets history when the current files alone already
+// exceed target — so a change that cannot fit does not destroy retained history. Returns
+// ErrQuotaExceeded when the current data still exceeds target with no history left to drop.
+//
+// Reclamation is precise and concurrency-safe without a grace window: ReclaimBlobs and
+// ReclaimObjects free only backings no chunk row references (an in-flight chunk always has
+// a row), and after each forget only the chunks that just became unreachable are deleted,
+// gated by last_seen < now so a chunk a concurrent session re-referenced after this call
+// began is skipped. In-flight chunks belong to no forgotten snapshot, so they are never
+// victims.
 func FitToTarget(ctx context.Context, m *model.Store, cs *chunkstore.Store, target int64, now time.Time) (int64, error) {
+	// Free fully-dead backings first: this makes used reflect reclaimable disk rather than
+	// dead-blob overhang (e.g. blobs left behind when a pull's chunks are cloned), so a
+	// folder that actually fits is not spuriously refused.
+	if _, err := cs.ReclaimBlobs(ctx); err != nil {
+		return 0, err
+	}
+	if _, err := cs.ReclaimObjects(ctx); err != nil {
+		return 0, err
+	}
 	used, err := Chargeable(ctx, m, cs)
 	if err != nil {
 		return 0, err
 	}
-	if target <= 0 || used <= target {
+	if used <= target {
 		return used, nil
 	}
-	sweepAt := now.Add(fitSweepLead)
+	// Do not destroy history for a change that cannot fit: if the current files alone
+	// already exceed target, refuse without forgetting anything.
+	if working, err := m.WorkingBytes(ctx); err != nil {
+		return used, err
+	} else if working > target {
+		return used, model.ErrQuotaExceeded
+	}
+
+	cutoff := now.UnixMilli()
 	snaps, err := m.ListSnapshots(ctx)
+	if err != nil {
+		return used, err
+	}
+	reachable, err := m.ReachableChunkIDs(ctx)
 	if err != nil {
 		return used, err
 	}
@@ -87,9 +106,22 @@ func FitToTarget(ctx context.Context, m *model.Store, cs *chunkstore.Store, targ
 		if err := m.Forget(ctx, snap.Root); err != nil && !errors.Is(err, model.ErrSnapshotNotFound) {
 			return used, err
 		}
-		if _, err := Sweep(ctx, m, cs, 0, sweepAt); err != nil {
+		next, err := m.ReachableChunkIDs(ctx)
+		if err != nil {
 			return used, err
 		}
+		if victims := setMinus(reachable, next); len(victims) > 0 {
+			if _, err := cs.DeleteChunks(ctx, victims, cutoff); err != nil {
+				return used, err
+			}
+			if _, err := cs.ReclaimBlobs(ctx); err != nil {
+				return used, err
+			}
+			if _, err := cs.ReclaimObjects(ctx); err != nil {
+				return used, err
+			}
+		}
+		reachable = next
 		if used, err = Chargeable(ctx, m, cs); err != nil {
 			return used, err
 		}
@@ -98,6 +130,17 @@ func FitToTarget(ctx context.Context, m *model.Store, cs *chunkstore.Store, targ
 		}
 	}
 	return used, model.ErrQuotaExceeded
+}
+
+// setMinus returns the ids in a that are not in b.
+func setMinus(a, b map[hasher.ChunkID]struct{}) []hasher.ChunkID {
+	out := make([]hasher.ChunkID, 0, len(a))
+	for id := range a {
+		if _, ok := b[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // Sweep deletes every chunk that is unreachable from the model and was last seen

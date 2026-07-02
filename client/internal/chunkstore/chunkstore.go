@@ -52,6 +52,9 @@ var (
 	ErrNoKey = errors.New("chunkstore: chunk is encrypted but no key was provided")
 	// ErrSchemaTooNew is returned when the database was written by a newer binary.
 	ErrSchemaTooNew = errors.New("chunkstore: database schema newer than this binary")
+	// ErrSchemaMismatch is returned when the database was written by an older,
+	// incompatible schema. Pre-release there are no migrations: delete the state dir.
+	ErrSchemaMismatch = errors.New("chunkstore: incompatible database schema; delete the folder state and resync")
 	// ErrZeroKey is returned when encryption is requested with a zero master key.
 	ErrZeroKey = errors.New("chunkstore: encryption requested with a zero master key")
 	// ErrCorruptIndex is returned when an index row is implausible, e.g. a stored
@@ -196,8 +199,11 @@ func (s *Store) init(ctx context.Context) error {
 		if _, err := fmt.Sscanf(v, "%d", &stored); err != nil {
 			return fmt.Errorf("chunkstore: unreadable schema_version %q: %w", v, err)
 		}
-		if stored > SchemaVersion {
+		switch {
+		case stored > SchemaVersion:
 			return fmt.Errorf("%w: found %d, support %d", ErrSchemaTooNew, stored, SchemaVersion)
+		case stored < SchemaVersion:
+			return fmt.Errorf("%w: found %d, support %d", ErrSchemaMismatch, stored, SchemaVersion)
 		}
 		return nil
 	}); err != nil {

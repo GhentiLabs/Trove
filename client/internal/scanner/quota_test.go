@@ -40,7 +40,12 @@ func TestScannerPrunesHistoryAtQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cdb.Close() })
-	cs, err := chunkstore.Open(chunkstore.Options{DB: cdb, BlobDir: filepath.Join(dir, "blobs")})
+	const chunk = 300 << 10 // above the min chunk size
+	// A small blob target lands each promoted history version in its own blob, as a real
+	// folder's history spans many blobs — so forgetting old versions frees whole blobs
+	// oldest-first. (Packed into one big blob, dead chunks can't be reclaimed until the
+	// whole blob dies, which needs compaction; that granularity is a documented tradeoff.)
+	cs, err := chunkstore.Open(chunkstore.Options{DB: cdb, BlobDir: filepath.Join(dir, "blobs"), BlobTargetSize: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +55,6 @@ func TestScannerPrunesHistoryAtQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = mdb.Close() })
-	const chunk = 300 << 10 // above the min chunk size, so each edit is its own reclaimable blob
 	ms, err := model.Open(model.Options{DB: mdb, NodeID: testNode, QuotaBytes: 3 * chunk})
 	if err != nil {
 		t.Fatal(err)
