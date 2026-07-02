@@ -49,10 +49,14 @@ type Folder struct {
 	QuotaBytes  int64  `json:"quota_bytes"`
 	// Synced reports the folder's live stores were readable; UsedBytes and
 	// Receipts are only meaningful when true.
-	Synced       bool      `json:"synced"`
-	UsedBytes    int64     `json:"used_bytes"`
-	Receipts     []Receipt `json:"receipts,omitempty"`
-	QuotaWarning string    `json:"quota_warning,omitempty"`
+	Synced    bool      `json:"synced"`
+	UsedBytes int64     `json:"used_bytes"`
+	Receipts  []Receipt `json:"receipts,omitempty"`
+	// Maxed reports the folder could not take its latest sync within its pledge;
+	// ShortBytes is how far the latest data overshoots.
+	Maxed        bool   `json:"maxed"`
+	ShortBytes   int64  `json:"short_bytes,omitempty"`
+	QuotaWarning string `json:"quota_warning,omitempty"`
 }
 
 // Status is the daemon's folder-level view.

@@ -2,9 +2,11 @@ package syncengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/hasher"
 	"github.com/GhentiLabs/Trove/client/internal/manifest"
 	"github.com/GhentiLabs/Trove/client/internal/model"
@@ -94,6 +96,11 @@ func (fs *folderState) runReconcile(ctx context.Context, a announce) error {
 		if err != nil {
 			return err
 		}
+		if res.refused {
+			// The pledge cannot hold the latest sync; hold the last-good state and stop.
+			// The next announce re-checks and clears the maxed mark if room frees up.
+			return nil
+		}
 		if res.complete {
 			root, err := m.CurrentRoot(ctx)
 			if err != nil {
@@ -144,6 +151,47 @@ type pageResult struct {
 	offset   int64
 	carry    *carryState
 	complete bool
+	// refused is set when the pledge could not hold this page's new data; the reconcile
+	// stops without advancing and the folder is marked maxed.
+	refused bool
+}
+
+// errPledgeExceeded stops a page whose new chunks would not fit the folder's pledge.
+var errPledgeExceeded = errors.New("syncengine: folder pledge exhausted")
+
+// admit gates a pull against the folder's pledge. It always admits a page that stores
+// no new data (deletions, metadata, or chunks already held) so a shrinking change can
+// always make room. Otherwise it prunes history to free space for the incoming chunks;
+// if even zero history cannot fit them, it marks the folder maxed and refuses.
+func (fs *folderState) admit(ctx context.Context, pull []manifest.ChunkRef) error {
+	quota := fs.cfg.Model.Quota()
+	if quota <= 0 {
+		fs.cfg.Health.clear()
+		return nil
+	}
+	need, err := fs.cfg.Coord.MissingBytes(ctx, pull)
+	if err != nil {
+		return err
+	}
+	if need == 0 {
+		fs.cfg.Health.clear()
+		return nil
+	}
+	used, err := gc.FitToTarget(ctx, fs.cfg.Model, fs.cfg.Chunks, quota-need, time.Now())
+	if err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
+		return err
+	}
+	if used+need > quota {
+		short := used + need - quota
+		if maxed, _ := fs.cfg.Health.Maxed(); !maxed {
+			fs.eng.log.Warn("syncengine: folder maxed out; cannot take the latest sync within its pledge",
+				"folder", fs.cfg.FolderID, "used", used, "need", need, "quota", quota, "short", short)
+		}
+		fs.cfg.Health.setMaxed(short)
+		return errPledgeExceeded
+	}
+	fs.cfg.Health.clear()
+	return nil
 }
 
 func (fs *folderState) applyPage(ctx context.Context, epoch uint64, since, offset int64, carry *carryState) (pageResult, error) {
@@ -167,6 +215,12 @@ func (fs *folderState) applyPage(ctx context.Context, epoch uint64, since, offse
 		wm := wms[0]
 		_, pull, err := convertManifests([]*wirepb.RemoteManifest{wm})
 		if err != nil {
+			return pageResult{}, err
+		}
+		switch err := fs.admit(ctx, pull); {
+		case errors.Is(err, errPledgeExceeded):
+			return pageResult{refused: true}, nil
+		case err != nil:
 			return pageResult{}, err
 		}
 		if err := fs.cfg.Coord.pull(ctx, pull, peer); err != nil {
@@ -193,6 +247,12 @@ func (fs *folderState) applyPage(ctx context.Context, epoch uint64, since, offse
 
 	batch, pull, err := convertManifests(wms)
 	if err != nil {
+		return pageResult{}, err
+	}
+	switch err := fs.admit(ctx, pull); {
+	case errors.Is(err, errPledgeExceeded):
+		return pageResult{refused: true}, nil
+	case err != nil:
 		return pageResult{}, err
 	}
 	if err := fs.cfg.Coord.pull(ctx, pull, peer); err != nil {

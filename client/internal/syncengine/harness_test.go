@@ -153,7 +153,7 @@ func wireEngines(t *testing.T, ctx context.Context, ownerSess, replicaSess *sess
 	}
 	coord := NewCoordinator(folderID, replica.fc, replica.chunks, 0, nil)
 	replicaEng, err = New(Options{Session: replicaSess, Folders: []FolderConfig{{
-		FolderID: folderID, Role: RoleReader, Root: replica.root, FolderCtx: replica.fc, Model: replica.model, Chunks: replica.chunks, Coord: coord, AuthorWriter: replica.authorWriter,
+		FolderID: folderID, Role: RoleReader, Root: replica.root, FolderCtx: replica.fc, Model: replica.model, Chunks: replica.chunks, Coord: coord, AuthorWriter: replica.authorWriter, Health: &FolderHealth{},
 	}}})
 	if err != nil {
 		t.Fatalf("replica engine: %v", err)

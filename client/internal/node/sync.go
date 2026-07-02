@@ -146,6 +146,7 @@ func (s *Service) buildSyncRuntime(ctx context.Context) (*syncRuntime, error) {
 			},
 		}
 		fc.Coord = syncengine.NewCoordinator(shareID, fc.FolderCtx, cs, 0, s.log)
+		fc.Health = &syncengine.FolderHealth{}
 		rt.folders = append(rt.folders, fc)
 		rt.byShare[shareID] = f
 	}

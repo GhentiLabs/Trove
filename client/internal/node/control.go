@@ -104,6 +104,7 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 	}
 	cf.Synced = true
 	cf.UsedBytes = used
+	cf.Maxed, cf.ShortBytes = fc.Health.Maxed()
 	for _, r := range receipts {
 		cf.Receipts = append(cf.Receipts, control.Receipt{PeerID: r.PeerID, HighWater: r.HighWater, SyncedAt: r.SyncedAt})
 	}

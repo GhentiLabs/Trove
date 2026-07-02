@@ -53,20 +53,28 @@ func Chargeable(ctx context.Context, m *model.Store, cs *chunkstore.Store) (int6
 const fitSweepLead = time.Second
 
 // FitToQuota forgets retained snapshots oldest-first and reclaims their chunks until
-// the folder's physical usage fits its quota, returning the resulting usage. It
-// measures Chargeable bytes and sweeps after each forget so superseded history is
-// reclaimed at once. It never evicts current files, so it returns ErrQuotaExceeded when
-// current data alone still exceeds the quota. Call it only from a folder's serialized
-// post-commit path: the sweep reclaims any unreachable chunk regardless of age, which is
-// safe there because every just-committed chunk is already referenced (reachability
-// protects it) and any current-data chunk is re-derivable from its working file.
+// the folder's physical usage fits its quota, returning the resulting usage. Run it
+// after a write to prune history the write pushed over the cap.
 func FitToQuota(ctx context.Context, m *model.Store, cs *chunkstore.Store, now time.Time) (int64, error) {
-	quota := m.Quota()
+	return FitToTarget(ctx, m, cs, m.Quota(), now)
+}
+
+// FitToTarget forgets retained snapshots oldest-first and reclaims their chunks until
+// the folder's physical usage fits target bytes, returning the resulting usage. A
+// target <= 0 is treated as unlimited. It measures Chargeable and sweeps after each
+// forget so superseded history is reclaimed at once, and never evicts current files, so
+// it returns ErrQuotaExceeded when current data alone still exceeds target. Callers use
+// a target below the quota to leave headroom for data about to be pulled. Call it only
+// from a folder's serialized post-commit path: the sweep reclaims any unreachable chunk
+// regardless of age, which is safe there because every just-committed chunk is already
+// referenced (reachability protects it) and any current-data chunk is re-derivable from
+// its working file.
+func FitToTarget(ctx context.Context, m *model.Store, cs *chunkstore.Store, target int64, now time.Time) (int64, error) {
 	used, err := Chargeable(ctx, m, cs)
 	if err != nil {
 		return 0, err
 	}
-	if quota <= 0 || used <= quota {
+	if target <= 0 || used <= target {
 		return used, nil
 	}
 	sweepAt := now.Add(fitSweepLead)
@@ -85,7 +93,7 @@ func FitToQuota(ctx context.Context, m *model.Store, cs *chunkstore.Store, now t
 		if used, err = Chargeable(ctx, m, cs); err != nil {
 			return used, err
 		}
-		if used <= quota {
+		if used <= target {
 			return used, nil
 		}
 	}

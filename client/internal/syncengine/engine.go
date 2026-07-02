@@ -99,6 +99,40 @@ type FolderConfig struct {
 	// SkipClone leaves materialized files un-cloned. The transient recovery store
 	// sets it, since its chunks are discarded.
 	SkipClone bool
+	// Health, when set, records whether this folder is maxed out (its pledge cannot
+	// hold the latest sync). Shared across the folder's sessions; nil disables tracking.
+	Health *FolderHealth
+}
+
+// FolderHealth is a folder's live enforcement state, shared across its peer sessions.
+type FolderHealth struct {
+	maxed     atomic.Bool
+	shortfall atomic.Int64
+}
+
+// Maxed reports whether the folder could not take its latest sync within its pledge,
+// and by how many bytes the latest data overshoots.
+func (h *FolderHealth) Maxed() (bool, int64) {
+	if h == nil {
+		return false, 0
+	}
+	return h.maxed.Load(), h.shortfall.Load()
+}
+
+func (h *FolderHealth) setMaxed(shortfall int64) {
+	if h == nil {
+		return
+	}
+	h.shortfall.Store(shortfall)
+	h.maxed.Store(true)
+}
+
+func (h *FolderHealth) clear() {
+	if h == nil {
+		return
+	}
+	h.maxed.Store(false)
+	h.shortfall.Store(0)
 }
 
 // Options configures an Engine bound to one Active session.
@@ -361,6 +395,14 @@ func (e *Engine) recordReceipt(ctx context.Context, rec *wirepb.SyncReceipt) {
 
 // ServedChunks is the number of chunks this engine has served as an owner.
 func (e *Engine) ServedChunks() int64 { return e.servedChunks.Load() }
+
+// folderHealth returns folder id's shared health state, or nil.
+func (e *Engine) folderHealth(id string) *FolderHealth {
+	if fs := e.folders[id]; fs != nil {
+		return fs.cfg.Health
+	}
+	return nil
+}
 
 func (e *Engine) serveLoop(ctx context.Context) {
 	for {

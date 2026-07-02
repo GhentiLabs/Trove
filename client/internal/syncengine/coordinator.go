@@ -190,6 +190,29 @@ func (c *Coordinator) pull(ctx context.Context, refs []manifest.ChunkRef, source
 	return firstErr
 }
 
+// MissingBytes is the total plaintext size of the distinct chunks in refs the node
+// does not already hold: the data a pull of refs would newly write to disk.
+func (c *Coordinator) MissingBytes(ctx context.Context, refs []manifest.ChunkRef) (int64, error) {
+	want, err := c.missing(ctx, refs)
+	if err != nil {
+		return 0, err
+	}
+	if len(want) == 0 {
+		return 0, nil
+	}
+	lengthByID := make(map[hasher.ChunkID]int64, len(refs))
+	for _, r := range refs {
+		if _, ok := lengthByID[r.ID]; !ok {
+			lengthByID[r.ID] = r.Length
+		}
+	}
+	var total int64
+	for _, id := range want {
+		total += lengthByID[id]
+	}
+	return total, nil
+}
+
 func (c *Coordinator) missing(ctx context.Context, refs []manifest.ChunkRef) ([]hasher.ChunkID, error) {
 	seen := make(map[hasher.ChunkID]struct{}, len(refs))
 	ids := make([]hasher.ChunkID, 0, len(refs))

@@ -527,6 +527,9 @@ func printLiveStatus(ctx context.Context, c *control.Client) error {
 			limit = formatSize(f.QuotaBytes)
 		}
 		fmt.Printf("  storage: %s / %s\n", formatSize(f.UsedBytes), limit)
+		if f.Maxed {
+			fmt.Printf("  MAXED OUT: over pledge by %s; raise the quota or delete files to take the latest sync\n", formatSize(f.ShortBytes))
+		}
 		if len(f.Receipts) == 0 {
 			fmt.Println("  not yet synced")
 			continue
