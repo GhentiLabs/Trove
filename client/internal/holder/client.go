@@ -124,9 +124,13 @@ func PutBlobOverConn(conn netio.Conn, folderID string) PutBlob {
 		if err != nil {
 			return err
 		}
-		if status != StatusOK {
+		switch status {
+		case StatusOK:
+			return nil
+		case StatusPledgeFull:
+			return ErrPledgeFull
+		default:
 			return fmt.Errorf("holder: put failed with status %d", status)
 		}
-		return nil
 	}
 }

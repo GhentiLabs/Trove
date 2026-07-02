@@ -11,7 +11,7 @@ import (
 // folder it does serve, returns ErrNotFound rather than a generic failure.
 func TestServeGetNotFound(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestServeUnknownFolderOps(t *testing.T) {
 // requests once earlier ones drain, so a peer cannot exhaust it by opening many streams.
 func TestServeShedExcessStreams(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

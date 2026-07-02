@@ -90,6 +90,18 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 		ID: f.ShareID, Role: b.roleOf(ctx, f), Root: f.Root,
 		Encrypted: f.Encrypted, Holder: f.Holder, KeepHistory: f.KeepHistory, QuotaBytes: f.QuotaBytes,
 	}
+	if f.Holder {
+		if rt != nil {
+			if hs := rt.holders[f.ShareID]; hs != nil {
+				cf.Synced = true
+				cf.UsedBytes = hs.Used()
+				if f.QuotaBytes > 0 && cf.UsedBytes >= f.QuotaBytes {
+					cf.Maxed = true
+				}
+			}
+		}
+		return cf, nil
+	}
 	fc := runtimeFolder(rt, f.ShareID)
 	if fc == nil {
 		return cf, nil

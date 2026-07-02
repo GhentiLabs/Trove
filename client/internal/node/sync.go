@@ -99,7 +99,7 @@ func (s *Service) buildSyncRuntime(ctx context.Context) (*syncRuntime, error) {
 			continue
 		}
 		if f.Holder {
-			hs, err := holder.Open(filepath.Join(s.opts.StateDir, "folders", f.ID, "holder"))
+			hs, err := holder.Open(filepath.Join(s.opts.StateDir, "folders", f.ID, "holder"), f.QuotaBytes)
 			if err != nil {
 				return nil, fmt.Errorf("node: open holder store %q: %w", f.ShareID, err)
 			}
@@ -529,7 +529,11 @@ func (s *holderPusherSet) trigger(p *holderPusher) {
 
 func (s *holderPusherSet) run(p *holderPusher) {
 	for {
-		if err := p.do(s.ctx); err != nil && s.ctx.Err() == nil {
+		switch err := p.do(s.ctx); {
+		case err == nil || s.ctx.Err() != nil:
+		case errors.Is(err, holder.ErrPledgeFull):
+			p.log.Warn("node: holder is full; it cannot store more of this folder until its operator raises the pledge", "folder", p.folder)
+		default:
 			p.log.Warn("node: push to holder", "folder", p.folder, "err", err)
 		}
 		p.mu.Lock()

@@ -47,6 +47,9 @@ const (
 	StatusNotFound BlobStatus = 1
 	// StatusError means the holder failed to serve or store the blob.
 	StatusError BlobStatus = 2
+	// StatusPledgeFull means the holder refused a put because storing it would exceed the
+	// pledge this node lends the folder.
+	StatusPledgeFull BlobStatus = 3
 )
 
 var (

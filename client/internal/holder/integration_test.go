@@ -108,7 +108,7 @@ func TestExportRestoreBitExact(t *testing.T) {
 	}
 	src.scan(t)
 
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestReconcileSkipsExistingBlobs(t *testing.T) {
 	writeFile(t, src.root, "big.bin", pseudoRandom(3<<20, 4))
 	src.scan(t)
 
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestCollectReclaimsSupersededBlobs(t *testing.T) {
 	writeFile(t, src.root, "gone.bin", pseudoRandom(3<<20, 8))
 	src.scan(t)
 
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestCollectGraceSkipsRecentBlobs(t *testing.T) {
 	src := newFolder(t, key)
 	writeFile(t, src.root, "a.txt", []byte("one"))
 	src.scan(t)
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestReconcileInterruptedKeepsPriorVersion(t *testing.T) {
 	writeFile(t, src.root, "a.txt", []byte("version one"))
 	src.scan(t)
 
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestRestoreRejectsTamperedChunk(t *testing.T) {
 	writeFile(t, src.root, "f.txt", pseudoRandom(2<<20, 3))
 	src.scan(t)
 
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestRestoreRejectsWrongKey(t *testing.T) {
 	writeFile(t, src.root, "f.txt", []byte("data"))
 	src.scan(t)
 
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -351,7 +351,7 @@ func TestRestoreRejectsWrongKey(t *testing.T) {
 func TestRestoreRejectsEscapingSymlink(t *testing.T) {
 	ctx := context.Background()
 	key := testKey(0x44)
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}

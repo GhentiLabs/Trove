@@ -11,7 +11,7 @@ import (
 )
 
 func TestStoreRoundTrip(t *testing.T) {
-	s, err := Open(t.TempDir())
+	s, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -105,5 +105,73 @@ func TestDecodeCatalogRejectsGarbage(t *testing.T) {
 	}
 	if _, err := DecodeCatalog(append(enc, 0xFF)); err == nil {
 		t.Fatal("DecodeCatalog accepted trailing bytes")
+	}
+}
+
+func TestStorePledgeEnforced(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, 100)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	blob := func(b byte) [crypto.BlindIDLen]byte {
+		var id [crypto.BlindIDLen]byte
+		id[0] = b
+		return id
+	}
+	sixty := make([]byte, 60)
+
+	if err := s.Put(blob(1), sixty); err != nil {
+		t.Fatalf("first put: %v", err)
+	}
+	if s.Used() != 60 {
+		t.Fatalf("Used = %d, want 60", s.Used())
+	}
+	// A second 60-byte blob would total 120 > 100: refused, and the first still serves.
+	if err := s.Put(blob(2), sixty); !errors.Is(err, ErrPledgeFull) {
+		t.Fatalf("over-pledge put err = %v, want ErrPledgeFull", err)
+	}
+	if s.Has(blob(2)) {
+		t.Fatal("refused blob was stored")
+	}
+	if !s.Has(blob(1)) || s.Used() != 60 {
+		t.Fatalf("existing blob or tally disturbed by a refused put: has=%v used=%d", s.Has(blob(1)), s.Used())
+	}
+	// Re-putting the same blob is size-neutral and always allowed.
+	if err := s.Put(blob(1), sixty); err != nil || s.Used() != 60 {
+		t.Fatalf("re-put err=%v used=%d, want nil/60", err, s.Used())
+	}
+	// Deleting frees the pledge so the second blob now fits.
+	if err := s.Delete(blob(1)); err != nil || s.Used() != 0 {
+		t.Fatalf("delete err=%v used=%d, want nil/0", err, s.Used())
+	}
+	if err := s.Put(blob(2), sixty); err != nil {
+		t.Fatalf("put after freeing space: %v", err)
+	}
+}
+
+func TestStoreUsageSeededOnOpen(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, 0)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var id [crypto.BlindIDLen]byte
+	id[0] = 0x9
+	if err := s.Put(id, make([]byte, 40)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	// A fresh handle over the same dir tallies existing blobs and enforces against them.
+	s2, err := Open(dir, 50)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if s2.Used() != 40 {
+		t.Fatalf("reopened Used = %d, want 40", s2.Used())
+	}
+	var id2 [crypto.BlindIDLen]byte
+	id2[0] = 0xA
+	if err := s2.Put(id2, make([]byte, 20)); !errors.Is(err, ErrPledgeFull) {
+		t.Fatalf("put over reopened pledge err = %v, want ErrPledgeFull", err)
 	}
 }

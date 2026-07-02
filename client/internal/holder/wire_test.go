@@ -187,7 +187,7 @@ func TestServeExportRestoreOverConn(t *testing.T) {
 	src.scan(t)
 
 	const fid = "group-fid"
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder Open: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestServeRejectsUnauthorizedPut(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			store, err := Open(t.TempDir())
+			store, err := Open(t.TempDir(), 0)
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -258,7 +258,7 @@ func TestServeUnknownFolder(t *testing.T) {
 // delete from an unauthorized peer is refused.
 func TestServeListDelete(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -168,6 +168,11 @@ func (s *Server) servePut(ctx context.Context, stream netio.Stream, store *Store
 		return
 	}
 	if err := store.Put(blinded, payload); err != nil {
+		if errors.Is(err, ErrPledgeFull) {
+			s.log.Warn("holder: put refused; pledge full", "folder", folderID, "peer", peerID)
+			_ = writeResponse(stream, StatusPledgeFull, nil)
+			return
+		}
 		s.log.Debug("holder: put", "folder", folderID, "err", err)
 		_ = writeResponse(stream, StatusError, nil)
 		return
