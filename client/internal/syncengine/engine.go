@@ -396,14 +396,6 @@ func (e *Engine) recordReceipt(ctx context.Context, rec *wirepb.SyncReceipt) {
 // ServedChunks is the number of chunks this engine has served as an owner.
 func (e *Engine) ServedChunks() int64 { return e.servedChunks.Load() }
 
-// folderHealth returns folder id's shared health state, or nil.
-func (e *Engine) folderHealth(id string) *FolderHealth {
-	if fs := e.folders[id]; fs != nil {
-		return fs.cfg.Health
-	}
-	return nil
-}
-
 func (e *Engine) serveLoop(ctx context.Context) {
 	for {
 		s, err := e.sess.Conn().AcceptStream(ctx)

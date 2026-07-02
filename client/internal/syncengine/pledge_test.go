@@ -29,7 +29,7 @@ func TestPledgeRefusesGrowthThenDeleteEscapes(t *testing.T) {
 	writeFile(t, owner.root, "big.bin", pseudoRandom(4<<20, 2))
 	owner.scan(t)
 	waitFor(t, convergeTimeout, "replica to report maxed", func() bool {
-		maxed, short := replicaEng.folderHealth(folderID).Maxed()
+		maxed, short := replicaEng.folders[folderID].cfg.Health.Maxed()
 		return maxed && short > 0
 	})
 	if replica.currentRoot(t) != smallRoot {
@@ -46,7 +46,7 @@ func TestPledgeRefusesGrowthThenDeleteEscapes(t *testing.T) {
 	}
 	owner.scan(t)
 	waitConverged(t, owner, replica)
-	if maxed, _ := replicaEng.folderHealth(folderID).Maxed(); maxed {
+	if maxed, _ := replicaEng.folders[folderID].cfg.Health.Maxed(); maxed {
 		t.Fatal("maxed not cleared after the folder shrank back within the pledge")
 	}
 }
@@ -65,7 +65,7 @@ func TestPledgeRaiseUnmaxes(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	_, replicaEng := startSync(t, ctx1, owner, replica)
 	waitFor(t, convergeTimeout, "replica to report maxed", func() bool {
-		maxed, _ := replicaEng.folderHealth(folderID).Maxed()
+		maxed, _ := replicaEng.folders[folderID].cfg.Health.Maxed()
 		return maxed
 	})
 	cancel1()
@@ -76,7 +76,7 @@ func TestPledgeRaiseUnmaxes(t *testing.T) {
 	defer cancel2()
 	_, replicaEng2 := startSync(t, ctx2, owner, replica)
 	waitConverged(t, owner, replica)
-	if maxed, _ := replicaEng2.folderHealth(folderID).Maxed(); maxed {
+	if maxed, _ := replicaEng2.folders[folderID].cfg.Health.Maxed(); maxed {
 		t.Fatal("still maxed after raising the pledge")
 	}
 	assertTreesEqual(t, owner.root, replica.root)
