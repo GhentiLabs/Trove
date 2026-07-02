@@ -66,7 +66,7 @@ const maxStoredLen = chunker.MaxSize + 1024
 
 // SchemaVersion is the chunkindex database layout version. Open rejects a
 // database written by a newer binary.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -92,7 +92,9 @@ CREATE TABLE IF NOT EXISTS blobs (
 );
 CREATE TABLE IF NOT EXISTS objects (
 	object_id INTEGER PRIMARY KEY,
-	path      TEXT NOT NULL
+	path      TEXT    NOT NULL,
+	size      INTEGER NOT NULL DEFAULT 0,
+	copied    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS chunks_by_object ON chunks(object_id) WHERE object_id IS NOT NULL;`
 
@@ -503,7 +505,8 @@ func (s *Store) IngestClone(ctx context.Context, srcPath string) ([]manifest.Chu
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: clone %q: %w", srcPath, err)
 	}
-	if !cloned {
+	copied := !cloned
+	if copied {
 		s.physicalOnce.Do(func() {
 			s.log.Warn("chunkstore: filesystem does not support reflink; using a physical copy, so current data costs about 2x disk")
 		})
@@ -524,7 +527,11 @@ func (s *Store) IngestClone(ctx context.Context, srcPath string) ([]manifest.Chu
 		// An empty file has no chunks and needs no object.
 		return refs, nil
 	}
-	if err := s.indexCloneRows(ctx, objID, objPath, crefs); err != nil {
+	var size int64
+	for _, r := range crefs {
+		size += int64(r.length)
+	}
+	if err := s.indexCloneRows(ctx, objID, objPath, crefs, size, copied); err != nil {
 		return nil, err
 	}
 	committed = true
@@ -568,12 +575,12 @@ func chunkObject(path string) ([]manifest.ChunkRef, []cloneRef, error) {
 
 // indexCloneRows commits the object row and points each chunk at its range in one
 // transaction, re-pointing existing chunks off any prior backing.
-func (s *Store) indexCloneRows(ctx context.Context, objID int64, objPath string, refs []cloneRef) error {
+func (s *Store) indexCloneRows(ctx context.Context, objID int64, objPath string, refs []cloneRef, size int64, copied bool) error {
 	now := time.Now().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO objects (object_id, path) VALUES (?, ?)`, objID, objPath); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO objects (object_id, path, size, copied) VALUES (?, ?, ?, ?)`, objID, objPath, size, boolToInt(copied)); err != nil {
 			return err
 		}
 		for _, r := range refs {
@@ -967,6 +974,29 @@ func (s *Store) ReclaimBlobs(ctx context.Context) (int, error) {
 		}
 	}
 	return len(dead), nil
+}
+
+// StoredBytes is the physical bytes this folder's chunk store charges against a
+// quota: every pack blob plus any physical-copy clone object. Reflink clones share
+// their extents with the working files (counted separately) and cost nothing here.
+func (s *Store) StoredBytes(ctx context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var blobs, objects int64
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(SUM(size), 0) FROM blobs`).Scan(&blobs); err != nil {
+		return 0, fmt.Errorf("chunkstore: sum blobs: %w", err)
+	}
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(SUM(size), 0) FROM objects WHERE copied = 1`).Scan(&objects); err != nil {
+		return 0, fmt.Errorf("chunkstore: sum copied objects: %w", err)
+	}
+	return blobs + objects, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // ReclaimObjects deletes clone objects that no longer back any chunk, along with

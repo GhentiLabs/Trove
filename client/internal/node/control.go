@@ -13,6 +13,7 @@ import (
 
 	"github.com/GhentiLabs/Trove/client/internal/config"
 	"github.com/GhentiLabs/Trove/client/internal/control"
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/membership"
 	"github.com/GhentiLabs/Trove/client/internal/model"
 	"github.com/GhentiLabs/Trove/client/internal/peermgr"
@@ -93,7 +94,7 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 	if fc == nil {
 		return cf, nil
 	}
-	used, err := fc.Model.ReachableLogicalBytes(ctx)
+	used, err := gc.Chargeable(ctx, fc.Model, fc.Chunks)
 	if err != nil {
 		return control.Folder{}, err
 	}
@@ -279,7 +280,7 @@ func (b controlBackend) SetQuota(ctx context.Context, folderID string, quota int
 	err = b.s.withRuntime(func(rt *syncRuntime, _ *peermgr.Manager) error {
 		if fc := runtimeFolder(rt, f.ShareID); fc != nil {
 			fc.Model.SetQuota(quota)
-			if err := fc.Model.PruneHistoryToFit(ctx); errors.Is(err, model.ErrQuotaExceeded) {
+			if _, err := gc.FitToQuota(ctx, fc.Model, fc.Chunks, time.Now()); errors.Is(err, model.ErrQuotaExceeded) {
 				out.QuotaWarning = "current data alone exceeds the quota; history was pruned but nothing more can be freed"
 			} else if err != nil {
 				return err

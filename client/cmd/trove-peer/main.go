@@ -19,8 +19,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/GhentiLabs/Trove/client/internal/chunkstore"
 	"github.com/GhentiLabs/Trove/client/internal/config"
 	"github.com/GhentiLabs/Trove/client/internal/control"
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/membership"
 	"github.com/GhentiLabs/Trove/client/internal/model"
 	"github.com/GhentiLabs/Trove/client/internal/node"
@@ -538,12 +540,12 @@ func printLiveStatus(ctx context.Context, c *control.Client) error {
 }
 
 func printFolderReceipts(ctx context.Context, dir, folderID, nodeID string, quota int64) error {
-	path := filepath.Join(dir, "folders", folderID, "model.db")
-	if _, err := os.Stat(path); err != nil {
+	fdir := filepath.Join(dir, "folders", folderID)
+	if _, err := os.Stat(filepath.Join(fdir, "model.db")); err != nil {
 		fmt.Println("  not yet synced")
 		return nil
 	}
-	mdb, err := storage.Open(storage.Options{Path: path, MaxOpenConns: 1})
+	mdb, err := storage.Open(storage.Options{Path: filepath.Join(fdir, "model.db"), MaxOpenConns: 1})
 	if err != nil {
 		return err
 	}
@@ -552,7 +554,17 @@ func printFolderReceipts(ctx context.Context, dir, folderID, nodeID string, quot
 	if err != nil {
 		return err
 	}
-	used, err := ms.ReachableLogicalBytes(ctx)
+	cdb, err := storage.Open(storage.Options{Path: filepath.Join(fdir, "chunk.db"), MaxOpenConns: 1})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cdb.Close() }()
+	cs, err := chunkstore.Open(chunkstore.Options{DB: cdb, BlobDir: filepath.Join(fdir, "blobs"), ObjectDir: filepath.Join(fdir, "objects")})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cs.Close() }()
+	used, err := gc.Chargeable(ctx, ms, cs)
 	if err != nil {
 		return err
 	}

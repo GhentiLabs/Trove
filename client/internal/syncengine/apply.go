@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/GhentiLabs/Trove/client/internal/chunkstore"
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/hasher"
 	"github.com/GhentiLabs/Trove/client/internal/manifest"
 	"github.com/GhentiLabs/Trove/client/internal/model"
@@ -30,12 +32,13 @@ func (fs *folderState) apply(ctx context.Context, batch []model.RemoteManifest, 
 	if err != nil {
 		return err
 	}
-	if err := fs.cfg.Model.PruneHistoryToFit(ctx); err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
-		fs.eng.log.Warn("syncengine: prune history to fit quota", "folder", fs.cfg.FolderID, "err", err)
-	}
-	// Best-effort: a crash here leaves the superseded chunks as clones until their
-	// snapshot is forgotten and GC reclaims them; the apply does not re-run.
+	// Promote first, so history lives in pack blobs before the fit loop forgets the
+	// snapshots that pin it. Best-effort: a crash here leaves the superseded chunks
+	// as clones until their snapshot is forgotten and GC reclaims them.
 	fs.promoteSuperseded(ctx, superseded)
+	if _, err := gc.FitToQuota(ctx, fs.cfg.Model, fs.cfg.Chunks, time.Now()); err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
+		fs.eng.log.Warn("syncengine: fit folder to quota", "folder", fs.cfg.FolderID, "err", err)
+	}
 	return nil
 }
 

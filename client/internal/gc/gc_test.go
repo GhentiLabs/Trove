@@ -355,3 +355,119 @@ func restore(t *testing.T, ms *model.Store, cs *chunkstore.Store, mid manifest.I
 	}
 	return buf.String()
 }
+
+func TestStoredBytesAndChargeable(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	putFile(t, ms, cs, "a.txt", "0123456789")
+	sb, err := cs.StoredBytes(ctx)
+	if err != nil || sb <= 0 {
+		t.Fatalf("StoredBytes = %d err=%v, want > 0", sb, err)
+	}
+	wb, err := ms.WorkingBytes(ctx)
+	if err != nil || wb != 10 {
+		t.Fatalf("WorkingBytes = %d err=%v, want 10", wb, err)
+	}
+	ch, err := Chargeable(ctx, ms, cs)
+	if err != nil || ch != wb+sb {
+		t.Fatalf("Chargeable = %d err=%v, want working+stored %d", ch, err, wb+sb)
+	}
+}
+
+// TestStoredBytesCloneNotDoubleCounted checks a clone-backed current file charges
+// its bytes once: a reflink clone shares extents (stored 0), a physical-copy clone
+// is a full copy (stored == working), never a partial in between.
+func TestStoredBytesCloneNotDoubleCounted(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+	diskPath := filepath.Join(t.TempDir(), "a.bin")
+
+	ingestClone(t, ms, cs, "a.bin", diskPath, genData(1<<20, 7))
+	wb, err := ms.WorkingBytes(ctx)
+	if err != nil || wb != 1<<20 {
+		t.Fatalf("WorkingBytes = %d err=%v, want %d", wb, err, 1<<20)
+	}
+	sb, err := cs.StoredBytes(ctx)
+	if err != nil {
+		t.Fatalf("StoredBytes: %v", err)
+	}
+	if sb != 0 && sb != wb {
+		t.Fatalf("clone StoredBytes = %d, want 0 (reflink) or %d (physical copy)", sb, wb)
+	}
+}
+
+// TestFitToQuotaToleratesRecurringRoot exercises a repeated snapshot root through the
+// prune loop: forgetting one occurrence clears the other the loop later revisits, and
+// current files are never evicted. Physical prune-frees-space (oldest-first) is covered
+// end to end by scanner.TestScannerPrunesHistoryAtQuota, which drives the real
+// clone+promote+blob flow that FitToQuota reclaims.
+func TestFitToQuotaToleratesRecurringRoot(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, ms, cs, "a.txt", "BBBBBBBBBB")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA") // same content as v1 -> recurring root
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snaps, _ := ms.ListSnapshots(ctx); len(snaps) != 3 {
+		t.Fatalf("want 3 snapshots including a recurring root, got %d", len(snaps))
+	}
+
+	ms.SetQuota(1) // impossibly small: forgets every snapshot without crashing on the dup
+	if _, err := FitToQuota(ctx, ms, cs, time.Now().Add(time.Minute)); !errors.Is(err, model.ErrQuotaExceeded) {
+		t.Fatalf("FitToQuota err = %v, want ErrQuotaExceeded", err)
+	}
+	if !has(t, cs, "AAAAAAAAAA") {
+		t.Fatal("current file evicted; only history may be dropped")
+	}
+}
+
+func TestFitToQuotaRejectsWhenCurrentExceeds(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA")
+	putFile(t, ms, cs, "b.txt", "BBBBBBBBBB")
+	ms.SetQuota(1) // no history to drop and current alone is over
+
+	used, err := FitToQuota(ctx, ms, cs, time.Now().Add(time.Minute))
+	if !errors.Is(err, model.ErrQuotaExceeded) {
+		t.Fatalf("FitToQuota err = %v, want ErrQuotaExceeded", err)
+	}
+	if used <= 1 {
+		t.Fatalf("reported used %d should reflect the over-quota current data", used)
+	}
+	if !has(t, cs, "AAAAAAAAAA") || !has(t, cs, "BBBBBBBBBB") {
+		t.Fatal("current files were evicted; only history may be dropped")
+	}
+}
+
+func TestFitToQuotaUnlimited(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, ms, cs, "a.txt", "BBBBBBBBBB")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Quota 0 = unlimited: nothing is pruned.
+	if _, err := FitToQuota(ctx, ms, cs, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("FitToQuota unlimited: %v", err)
+	}
+	snaps, err := ms.ListSnapshots(ctx)
+	if err != nil || len(snaps) != 2 {
+		t.Fatalf("snapshots = %d err=%v, want 2 (unlimited never prunes)", len(snaps), err)
+	}
+}

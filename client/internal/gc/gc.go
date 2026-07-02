@@ -9,6 +9,7 @@ package gc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,6 +28,68 @@ type Result struct {
 	ChunksDeleted    int
 	BlobsReclaimed   int
 	ObjectsReclaimed int
+}
+
+// Chargeable is a folder's physical storage against its quota: the working files
+// it materializes (model) plus the chunks it stores on disk (chunkstore blobs and
+// physical-copy clones). Reflink clones share extents with the working files and
+// are not double-counted. SQLite databases are excluded.
+func Chargeable(ctx context.Context, m *model.Store, cs *chunkstore.Store) (int64, error) {
+	working, err := m.WorkingBytes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	stored, err := cs.StoredBytes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return working + stored, nil
+}
+
+// fitSweepLead pushes the fit-loop sweep cutoff just past now, so a chunk that was
+// promoted then had its snapshot forgotten in this same pass (its last_seen equal to
+// now to the millisecond) is reclaimed immediately rather than lingering a full grace
+// period. Reachability, not grace, protects live chunks in the post-commit fit path.
+const fitSweepLead = time.Second
+
+// FitToQuota forgets retained snapshots oldest-first and reclaims their chunks until
+// the folder's physical usage fits its quota, returning the resulting usage. It
+// measures Chargeable bytes and sweeps after each forget so superseded history is
+// reclaimed at once. It never evicts current files, so it returns ErrQuotaExceeded when
+// current data alone still exceeds the quota. Call it only from a folder's serialized
+// post-commit path: the sweep reclaims any unreachable chunk regardless of age, which is
+// safe there because every just-committed chunk is already referenced (reachability
+// protects it) and any current-data chunk is re-derivable from its working file.
+func FitToQuota(ctx context.Context, m *model.Store, cs *chunkstore.Store, now time.Time) (int64, error) {
+	quota := m.Quota()
+	used, err := Chargeable(ctx, m, cs)
+	if err != nil {
+		return 0, err
+	}
+	if quota <= 0 || used <= quota {
+		return used, nil
+	}
+	sweepAt := now.Add(fitSweepLead)
+	snaps, err := m.ListSnapshots(ctx)
+	if err != nil {
+		return used, err
+	}
+	for _, snap := range snaps {
+		// Forget is root-keyed, so a recurring root or a concurrent prune may already be gone.
+		if err := m.Forget(ctx, snap.Root); err != nil && !errors.Is(err, model.ErrSnapshotNotFound) {
+			return used, err
+		}
+		if _, err := Sweep(ctx, m, cs, 0, sweepAt); err != nil {
+			return used, err
+		}
+		if used, err = Chargeable(ctx, m, cs); err != nil {
+			return used, err
+		}
+		if used <= quota {
+			return used, nil
+		}
+	}
+	return used, model.ErrQuotaExceeded
 }
 
 // Sweep deletes every chunk that is unreachable from the model and was last seen

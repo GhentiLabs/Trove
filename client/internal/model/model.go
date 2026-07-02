@@ -194,6 +194,9 @@ func Open(opts Options) (*Store, error) {
 // the next prune.
 func (s *Store) SetQuota(v int64) { s.quota.Store(v) }
 
+// Quota returns the folder's storage cap in bytes; 0 means unlimited.
+func (s *Store) Quota() int64 { return s.quota.Load() }
+
 func (s *Store) init(ctx context.Context) error {
 	return s.db.WithTx(ctx, func(tx *storage.Tx) error {
 		if _, err := tx.Exec(ctx, schema); err != nil {
