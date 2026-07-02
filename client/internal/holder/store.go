@@ -86,31 +86,12 @@ func (s *Store) path(blinded [crypto.BlindIDLen]byte) (dir, file string) {
 
 // Put stores data under the blinded id, replacing any existing blob atomically. It
 // returns ErrPledgeFull when the store is capped and the write would exceed the cap.
+// The payload is written to a temp file first (concurrent puts stage in parallel); the
+// pledge check, rename, and tally update run under the store lock so a concurrent put or
+// delete of the same content-addressed id cannot drift the tally.
 func (s *Store) Put(blinded [crypto.BlindIDLen]byte, data []byte) error {
 	shard, final := s.path(blinded)
 	newSize := int64(len(data))
-
-	// Reserve the net size change against the pledge before writing. A re-put of the same
-	// content-addressed blob is size-neutral, so re-pushes never drift the tally.
-	var oldSize int64
-	if info, err := os.Stat(final); err == nil {
-		oldSize = info.Size()
-	}
-	s.mu.Lock()
-	if s.quota > 0 && s.used-oldSize+newSize > s.quota {
-		s.mu.Unlock()
-		return ErrPledgeFull
-	}
-	s.used += newSize - oldSize
-	s.mu.Unlock()
-	reserved := true
-	defer func() {
-		if reserved {
-			s.mu.Lock()
-			s.used -= newSize - oldSize
-			s.mu.Unlock()
-		}
-	}()
 
 	if err := os.MkdirAll(shard, 0o700); err != nil {
 		return fmt.Errorf("holder: shard dir: %w", err)
@@ -132,11 +113,29 @@ func (s *Store) Put(blinded [crypto.BlindIDLen]byte, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("holder: close: %w", err)
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var oldSize int64
+	if info, err := os.Stat(final); err == nil {
+		oldSize = info.Size()
+	}
+	if s.quota > 0 && s.used-oldSize+newSize > s.quota {
+		return ErrPledgeFull
+	}
 	if err := os.Rename(tmpName, final); err != nil {
 		return fmt.Errorf("holder: rename: %w", err)
 	}
-	reserved = false // the reserved bytes are now on disk
+	s.used += newSize - oldSize
 	return nil
+}
+
+// SetQuota changes the pledge cap live; 0 is unlimited. A holder over the new cap keeps
+// what it holds and refuses further puts until it drops below the cap.
+func (s *Store) SetQuota(quota int64) {
+	s.mu.Lock()
+	s.quota = quota
+	s.mu.Unlock()
 }
 
 // Get returns the blob stored under the blinded id, or ErrNotFound.
@@ -160,9 +159,12 @@ func (s *Store) Has(blinded [crypto.BlindIDLen]byte) bool {
 }
 
 // Delete removes the blob stored under the blinded id, if present, crediting its bytes
-// back to the pledge.
+// back to the pledge. The stat, remove, and tally update run under the store lock so a
+// concurrent put of the same id cannot drift the tally.
 func (s *Store) Delete(blinded [crypto.BlindIDLen]byte) error {
 	_, file := s.path(blinded)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var size int64
 	if info, err := os.Stat(file); err == nil {
 		size = info.Size()
@@ -170,9 +172,7 @@ func (s *Store) Delete(blinded [crypto.BlindIDLen]byte) error {
 	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("holder: delete: %w", err)
 	}
-	s.mu.Lock()
 	s.used -= size
-	s.mu.Unlock()
 	return nil
 }
 

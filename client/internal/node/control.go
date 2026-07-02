@@ -97,6 +97,7 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 				cf.UsedBytes = hs.Used()
 				if f.QuotaBytes > 0 && cf.UsedBytes >= f.QuotaBytes {
 					cf.Maxed = true
+					cf.ShortBytes = cf.UsedBytes - f.QuotaBytes
 				}
 			}
 		}
@@ -117,6 +118,12 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 	cf.Synced = true
 	cf.UsedBytes = used
 	cf.Maxed, cf.ShortBytes = fc.Health.Maxed()
+	// A node over its own pledge is maxed even if the sync engine never refused a pull —
+	// e.g. an owner whose own working set exceeds the pledge (its files cannot be evicted).
+	if !cf.Maxed && f.QuotaBytes > 0 && used > f.QuotaBytes {
+		cf.Maxed = true
+		cf.ShortBytes = used - f.QuotaBytes
+	}
 	for _, r := range receipts {
 		cf.Receipts = append(cf.Receipts, control.Receipt{PeerID: r.PeerID, HighWater: r.HighWater, SyncedAt: r.SyncedAt})
 	}
@@ -291,6 +298,11 @@ func (b controlBackend) SetQuota(ctx context.Context, folderID string, quota int
 	}
 	var out control.Folder
 	err = b.s.withRuntime(func(rt *syncRuntime, _ *peermgr.Manager) error {
+		if rt != nil {
+			if hs := rt.holders[f.ShareID]; hs != nil {
+				hs.SetQuota(quota)
+			}
+		}
 		if fc := runtimeFolder(rt, f.ShareID); fc != nil {
 			fc.Model.SetQuota(quota)
 			if _, err := gc.FitToQuota(ctx, fc.Model, fc.Chunks, time.Now()); errors.Is(err, model.ErrQuotaExceeded) {
