@@ -508,6 +508,15 @@ func folderRoleName(ctx context.Context, p *peer, f config.Folder) string {
 	return "reader"
 }
 
+// maxedRemedy is the advice appended to a MAXED OUT line. A holder cannot delete the
+// ciphertext it stores for other members, so its only recourse is a larger pledge.
+func maxedRemedy(holder bool) string {
+	if holder {
+		return "raise the quota (this node stores encrypted data for others and cannot delete it)"
+	}
+	return "raise the quota or delete files to take the latest sync"
+}
+
 // printLiveStatus renders the running daemon's view in the same shape as the
 // direct on-disk path below, which the e2e harness parses.
 func printLiveStatus(ctx context.Context, c *control.Client) error {
@@ -528,7 +537,12 @@ func printLiveStatus(ctx context.Context, c *control.Client) error {
 		}
 		fmt.Printf("  storage: %s / %s\n", formatSize(f.UsedBytes), limit)
 		if f.Maxed {
-			fmt.Printf("  MAXED OUT: over pledge by %s; raise the quota or delete files to take the latest sync\n", formatSize(f.ShortBytes))
+			fmt.Printf("  MAXED OUT: over pledge by %s; %s\n", formatSize(f.ShortBytes), maxedRemedy(f.Holder))
+		}
+		// A holder stores encrypted data for other members; it keeps no working tree and
+		// records no sync receipts, so the receipt tail below does not apply to it.
+		if f.Holder {
+			continue
 		}
 		if len(f.Receipts) == 0 {
 			fmt.Println("  not yet synced")
@@ -576,6 +590,9 @@ func printFolderReceipts(ctx context.Context, dir, folderID, nodeID string, quot
 		limit = formatSize(quota)
 	}
 	fmt.Printf("  storage: %s / %s\n", formatSize(used), limit)
+	if quota > 0 && used > quota {
+		fmt.Printf("  MAXED OUT: over pledge by %s; %s\n", formatSize(used-quota), maxedRemedy(false))
+	}
 	receipts, err := ms.Receipts(ctx, model.LocalSync)
 	if err != nil {
 		return err

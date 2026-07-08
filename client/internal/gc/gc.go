@@ -85,10 +85,14 @@ func FitToTarget(ctx context.Context, m *model.Store, cs *chunkstore.Store, targ
 		return used, nil
 	}
 	// Do not destroy history for a change that cannot fit: if the current files alone
-	// already exceed target, refuse without forgetting anything.
-	if working, err := m.WorkingBytes(ctx); err != nil {
+	// already exceed target, refuse without forgetting anything. Current files cost
+	// CurrentDataFactor times their logical size on disk (2 without reflink), and that
+	// floor is what survives forgetting every snapshot.
+	working, err := m.WorkingBytes(ctx)
+	if err != nil {
 		return used, err
-	} else if working > target {
+	}
+	if cs.CurrentDataFactor()*working > target {
 		return used, model.ErrQuotaExceeded
 	}
 

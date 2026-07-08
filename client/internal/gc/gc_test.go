@@ -431,6 +431,61 @@ func TestFitToQuotaToleratesRecurringRoot(t *testing.T) {
 	}
 }
 
+// TestDeleteChunksSkipsReReferencedVictim checks the last_seen cutoff that FitToTarget and
+// Sweep both lean on: a victim whose last_seen is not strictly below the cutoff — a chunk a
+// concurrent session re-referenced after the sweep selected it — is spared, while the same
+// victim is collected once the cutoff moves past its last_seen. The FitToTarget tests above
+// pass now.Add(time.Minute), so every chunk is comfortably eligible and this guard is never
+// exercised through that path.
+func TestDeleteChunksSkipsReReferencedVictim(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	// Retain history so forgetting S1 makes v1's chunk a genuine, unreachable GC victim.
+	putFile(t, ms, cs, "a.txt", "version one")
+	s1, _ := ms.Cut(ctx)
+	putFile(t, ms, cs, "a.txt", "a different second version")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.Forget(ctx, s1); err != nil {
+		t.Fatal(err)
+	}
+
+	victim := chunkID("version one")
+	var lastSeen int64
+	found := false
+	for stat, err := range cs.IterChunks(ctx) {
+		if err != nil {
+			t.Fatalf("IterChunks: %v", err)
+		}
+		if stat.ID == victim {
+			lastSeen, found = stat.LastSeen, true
+		}
+	}
+	if !found {
+		t.Fatal("victim chunk not present before the delete")
+	}
+
+	// A cutoff no newer than the victim's last_seen models a chunk re-referenced after the
+	// sweep chose it as a victim: DeleteChunks must spare it (the guard is last_seen < cutoff).
+	if n, err := cs.DeleteChunks(ctx, []hasher.ChunkID{victim}, lastSeen); err != nil || n != 0 {
+		t.Fatalf("DeleteChunks at cutoff==last_seen deleted %d (err %v), want 0", n, err)
+	}
+	if !has(t, cs, "version one") {
+		t.Fatal("re-referenced victim deleted despite the cutoff guard")
+	}
+
+	// Once the cutoff passes its last_seen, the same victim is collected — proving the
+	// survival above was the guard, not an inability to delete.
+	if n, err := cs.DeleteChunks(ctx, []hasher.ChunkID{victim}, lastSeen+1); err != nil || n != 1 {
+		t.Fatalf("DeleteChunks past last_seen deleted %d (err %v), want 1", n, err)
+	}
+	if has(t, cs, "version one") {
+		t.Fatal("victim not collected once the cutoff passed its last_seen")
+	}
+}
+
 func TestFitToQuotaRejectsWhenCurrentExceeds(t *testing.T) {
 	ctx := context.Background()
 	ms, cs := newStores(t)

@@ -132,7 +132,10 @@ func (s *Service) buildSyncRuntime(ctx context.Context) (*syncRuntime, error) {
 			return nil, fmt.Errorf("node: open chunk db %q: %w", dir, err)
 		}
 		rt.closers = append(rt.closers, cdb.Close)
-		cs, err := chunkstore.Open(chunkstore.Options{DB: cdb, BlobDir: filepath.Join(dir, "blobs"), ObjectDir: filepath.Join(dir, "objects"), Logger: s.log})
+		if err := os.MkdirAll(f.Root, 0o700); err != nil {
+			return nil, fmt.Errorf("node: folder root %q: %w", f.Root, err)
+		}
+		cs, err := chunkstore.Open(chunkstore.Options{DB: cdb, BlobDir: filepath.Join(dir, "blobs"), ObjectDir: filepath.Join(dir, "objects"), Root: f.Root, Logger: s.log})
 		if err != nil {
 			return nil, fmt.Errorf("node: open chunk store %q: %w", f.ShareID, err)
 		}
@@ -474,12 +477,13 @@ func (rt *syncRuntime) startHolderPush(ctx context.Context, log *slog.Logger, se
 		p := &holderPusher{folder: shareID, log: log, do: func(ctx context.Context) error {
 			exportCtx := chunkstore.FolderContext{Encrypted: true, MasterKey: folderKey}
 			return holder.Reconcile(ctx, folderKey, target.Model, target.Chunks, exportCtx, holder.HasBlobsOverConn(conn, shareID), holder.PutBlobOverConn(conn, shareID))
+		}, collect: func(ctx context.Context) error {
+			return holder.Collect(ctx, folderKey, target.Model, holder.ListBlobsOverConn(conn, shareID), holder.DeleteBlobsOverConn(conn, shareID), holderGCGraceMillis, time.Now().UnixMilli())
 		}}
 		set.trigger(p)
 		cancels = append(cancels, target.Coord.OnAnnounce(func() { set.trigger(p) }))
 		set.wg.Go(func() {
-			err := holder.Collect(ctx, folderKey, target.Model, holder.ListBlobsOverConn(conn, shareID), holder.DeleteBlobsOverConn(conn, shareID), holderGCGraceMillis, time.Now().UnixMilli())
-			if err != nil && ctx.Err() == nil {
+			if err := p.collect(ctx); err != nil && ctx.Err() == nil {
 				log.Warn("node: holder gc", "folder", shareID, "err", err)
 			}
 		})
@@ -493,9 +497,10 @@ func (rt *syncRuntime) startHolderPush(ctx context.Context, log *slog.Logger, se
 }
 
 type holderPusher struct {
-	do     func(context.Context) error
-	folder string
-	log    *slog.Logger
+	do      func(context.Context) error
+	collect func(context.Context) error
+	folder  string
+	log     *slog.Logger
 
 	mu      sync.Mutex
 	running bool
@@ -529,7 +534,17 @@ func (s *holderPusherSet) trigger(p *holderPusher) {
 
 func (s *holderPusherSet) run(p *holderPusher) {
 	for {
-		switch err := p.do(s.ctx); {
+		err := p.do(s.ctx)
+		// A full holder may be holding blobs this folder no longer references. Reclaim its
+		// dead blobs and retry once before reporting it full, so history the writer has
+		// since pruned frees room for the current data.
+		if errors.Is(err, holder.ErrPledgeFull) && p.collect != nil && s.ctx.Err() == nil {
+			if cerr := p.collect(s.ctx); cerr != nil && s.ctx.Err() == nil {
+				p.log.Warn("node: holder gc on full", "folder", p.folder, "err", cerr)
+			}
+			err = p.do(s.ctx)
+		}
+		switch {
 		case err == nil || s.ctx.Err() != nil:
 		case errors.Is(err, holder.ErrPledgeFull):
 			p.log.Warn("node: holder is full; it cannot store more of this folder until its operator raises the pledge", "folder", p.folder)

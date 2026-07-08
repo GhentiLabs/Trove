@@ -95,7 +95,10 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 			if hs := rt.holders[f.ShareID]; hs != nil {
 				cf.Synced = true
 				cf.UsedBytes = hs.Used()
-				if f.QuotaBytes > 0 && cf.UsedBytes >= f.QuotaBytes {
+				// Strictly over, matching the sync side and the holder's own Put, which
+				// refuses only once a blob would push it past the pledge: exactly at the
+				// cap is full, not over.
+				if f.QuotaBytes > 0 && cf.UsedBytes > f.QuotaBytes {
 					cf.Maxed = true
 					cf.ShortBytes = cf.UsedBytes - f.QuotaBytes
 				}

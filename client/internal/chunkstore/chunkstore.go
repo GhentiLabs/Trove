@@ -127,6 +127,9 @@ type Store struct {
 	nextObjectID int64
 	target       int64
 
+	cloneFn       func(src, dst string) error // clone primitive, injectable in tests
+	curDataFactor int64                       // 1 with reflink, 2 when clones are physical copies
+
 	physicalOnce sync.Once // guards the one-time "reflink unsupported" warning
 }
 
@@ -140,6 +143,14 @@ type Options struct {
 	ObjectDir      string
 	Logger         *slog.Logger
 	BlobTargetSize int64
+	// Root is the folder root that current files are cloned from. The store checks whether
+	// it shares a filesystem with ObjectDir to know a current file's real on-disk cost (a
+	// root on a separate filesystem always costs a physical copy). Empty skips that check.
+	Root string
+
+	// cloneFn overrides the copy-on-write clone primitive so a test can force the
+	// physical-copy path; production leaves it nil and uses the platform clone.
+	cloneFn func(src, dst string) error
 }
 
 // Open prepares the store, ensuring the schema and recovering any pack blob that
@@ -172,11 +183,53 @@ func Open(opts Options) (*Store, error) {
 	if target <= 0 {
 		target = BlobTargetSize
 	}
-	s := &Store{db: opts.DB, dir: opts.BlobDir, objectDir: objectDir, log: log, nextID: 1, nextObjectID: 1, target: target}
+	cloneFn := opts.cloneFn
+	if cloneFn == nil {
+		cloneFn = clone
+	}
+	s := &Store{db: opts.DB, dir: opts.BlobDir, objectDir: objectDir, log: log, nextID: 1, nextObjectID: 1, target: target, cloneFn: cloneFn}
+	s.curDataFactor = 1
+	if !probeReflink(cloneFn, opts.Root, objectDir) {
+		s.curDataFactor = 2
+	}
 	if err := s.init(context.Background()); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// CurrentDataFactor is how many times its logical size a current file costs on disk: 1
+// when the filesystem supports reflink (the store clones each working file, sharing its
+// extents for ~0 extra disk), 2 when it does not (the clone is a physical copy). Quota
+// admission multiplies a folder's working-set size by this to charge real on-disk bytes,
+// so a pledge is never exceeded on a filesystem that stores current data twice.
+func (s *Store) CurrentDataFactor() int64 { return s.curDataFactor }
+
+// probeReflink reports whether a current file cloned from root into objectDir will share
+// extents (reflink) rather than cost a full physical copy. That needs both on one
+// filesystem AND that filesystem supporting copy-on-write, so it first checks root and
+// objectDir share a device (a different-filesystem root always copies), then that a clone
+// within objectDir actually reflinks. An empty root skips the cross-filesystem check, and
+// any failure assumes no reflink, the safe assumption for a hard pledge.
+func probeReflink(cloneFn func(src, dst string) error, root, objectDir string) bool {
+	if root != "" {
+		if same, err := sameFilesystem(root, objectDir); err != nil || !same {
+			return false
+		}
+	}
+	src := filepath.Join(objectDir, ".reflink-probe.src")
+	dst := filepath.Join(objectDir, ".reflink-probe.dst")
+	_ = os.Remove(src)
+	_ = os.Remove(dst)
+	if err := os.WriteFile(src, []byte{0}, 0o600); err != nil {
+		return false
+	}
+	defer func() { _ = os.Remove(src) }()
+	cloned, err := cloneOrCopyWith(cloneFn, src, dst)
+	if err == nil {
+		_ = os.Remove(dst)
+	}
+	return err == nil && cloned
 }
 
 func (s *Store) init(ctx context.Context) error {
@@ -507,7 +560,7 @@ func (s *Store) IngestClone(ctx context.Context, srcPath string) ([]manifest.Chu
 		}
 	}()
 
-	cloned, err := cloneOrCopy(srcPath, objPath)
+	cloned, err := cloneOrCopyWith(s.cloneFn, srcPath, objPath)
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: clone %q: %w", srcPath, err)
 	}
@@ -586,7 +639,7 @@ func (s *Store) indexCloneRows(ctx context.Context, objID int64, objPath string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO objects (object_id, path, size, copied) VALUES (?, ?, ?, ?)`, objID, objPath, size, boolToInt(copied)); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO objects (object_id, path, size, copied) VALUES (?, ?, ?, ?)`, objID, objPath, size, copied); err != nil {
 			return err
 		}
 		for _, r := range refs {
@@ -996,13 +1049,6 @@ func (s *Store) StoredBytes(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("chunkstore: sum copied objects: %w", err)
 	}
 	return blobs + objects, nil
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 // ReclaimObjects deletes clone objects that no longer back any chunk, along with

@@ -15,6 +15,7 @@ import (
 	"github.com/GhentiLabs/Trove/client/internal/crypto"
 	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/hasher"
+	"github.com/GhentiLabs/Trove/client/internal/holder"
 	"github.com/GhentiLabs/Trove/client/internal/manifest"
 	"github.com/GhentiLabs/Trove/client/internal/membership"
 	"github.com/GhentiLabs/Trove/client/internal/model"
@@ -205,6 +206,39 @@ func TestHolderPushCoalesces(t *testing.T) {
 	set.trigger(p)
 	if runs.Load() != 2 {
 		t.Fatal("trigger after stop started a new run")
+	}
+}
+
+// TestHolderPushCollectsOnFull checks that a push refused with ErrPledgeFull triggers a
+// reclaim of the holder's dead blobs and one retry before giving up, so pruned history
+// frees room for the current data without waiting for the next trigger.
+func TestHolderPushCollectsOnFull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	set := &holderPusherSet{ctx: ctx}
+
+	var pushes, collects atomic.Int64
+	p := &holderPusher{folder: "f", log: slog.New(slog.DiscardHandler),
+		do: func(context.Context) error {
+			if pushes.Add(1) == 1 {
+				return holder.ErrPledgeFull // first push finds the holder full
+			}
+			return nil // after a collect, the retry fits
+		},
+		collect: func(context.Context) error {
+			collects.Add(1)
+			return nil
+		},
+	}
+
+	set.trigger(p)
+	set.stop()
+
+	if got := collects.Load(); got != 1 {
+		t.Fatalf("collects = %d, want 1 reclaim on ErrPledgeFull", got)
+	}
+	if got := pushes.Load(); got != 2 {
+		t.Fatalf("pushes = %d, want 2 (initial refusal + retry after reclaim)", got)
 	}
 }
 
