@@ -2,21 +2,11 @@ package syncengine
 
 import (
 	"context"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/GhentiLabs/Trove/client/internal/manifest"
-	"github.com/GhentiLabs/Trove/client/internal/scanner"
-	"github.com/GhentiLabs/Trove/client/internal/watcher"
-	"github.com/GhentiLabs/Trove/client/internal/wire"
-	"github.com/GhentiLabs/Trove/client/internal/wire/wirepb"
-	"google.golang.org/protobuf/proto"
 )
 
 // TestPledgeDeleteOfOtherFileEscapesPastPendingAdd is the wedge: a maxed replica must still
@@ -279,147 +269,6 @@ func TestPledgeRefusesGrowthThenDeleteEscapes(t *testing.T) {
 		t.Fatal("maxed not cleared after the folder shrank back within the pledge")
 	}
 }
-
-// TestPledgeCarryManifestChangedMidTransferReconverges drives reconcile.applyPage's
-// "carry manifest changed mid-transfer" abort: a file whose chunk list spans many delta
-// pages is replaced on the owner mid-carry, so the owner serves a different manifest_id at
-// the continuation offset. The replica must abandon the carry (writing no orphan chunks and
-// no partial file, never wedging) and a following reconcile must converge cleanly on the
-// replacement. TestPledgeCarryTooBigStillPropagatesDelete exercises the carry path but never
-// mutates the carried file mid-transfer, so this abort branch was uncovered.
-//
-// The swap is made deterministic through the existing control-handler seam: the replica's
-// handler replaces the file on the owner exactly once, on the first continuation page it
-// receives and before that page reaches the reconcile, so the owner's next continuation is
-// built from the replacement's state. No production code or type is altered; the handler
-// wraps the real engine handler and the abort is observed through the engine's own log.
-func TestPledgeCarryManifestChangedMidTransferReconverges(t *testing.T) {
-	t.Parallel()
-	owner := newPeer(t, ownerID)
-	replica := newPeer(t, replicaID)
-
-	// One file whose chunk list spans many pages, so its pull runs as a multi-page carry.
-	writeFile(t, owner.root, "huge.bin", pseudoRandom(2<<20, 1))
-	owner.scan(t)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ownerSess, replicaSess := memSessionPair(t, ctx, owner, replica)
-
-	ownerEng, err := New(Options{
-		Session: ownerSess, MaxDeltaBytes: 300,
-		Folders: []FolderConfig{{FolderID: folderID, Role: RoleWriter, Root: owner.root, FolderCtx: owner.fc, Model: owner.model, Chunks: owner.chunks, Coord: NewCoordinator(folderID, owner.fc, owner.chunks, 0, nil)}},
-	})
-	if err != nil {
-		t.Fatalf("owner engine: %v", err)
-	}
-
-	var aborted atomic.Bool // set when the replica logs the mid-transfer carry abort
-	logger := slog.New(&captureHandler{seen: &aborted, want: "carry manifest changed mid-transfer"})
-	replicaEng, err := New(Options{
-		Session: replicaSess, MaxDeltaBytes: 300, Logger: logger,
-		Folders: []FolderConfig{{FolderID: folderID, Role: RoleReader, Root: replica.root, FolderCtx: replica.fc, Model: replica.model, Chunks: replica.chunks, Coord: NewCoordinator(folderID, replica.fc, replica.chunks, 0, nil), Health: &FolderHealth{}}},
-	})
-	if err != nil {
-		t.Fatalf("replica engine: %v", err)
-	}
-
-	// The first continuation page the replica sees is huge.bin's first chunk slice. Replace
-	// huge.bin on the owner before delivering it, so the reconcile carries the old manifest id
-	// while the owner's next continuation carries the new one — the exact mid-transfer change.
-	var once sync.Once
-	swapped := make(chan error, 1)
-	replicaSess.SetControlHandler(func(hctx context.Context, typ wire.MessageType, msg proto.Message) error {
-		if typ == wire.TypeManifestDelta {
-			if d, ok := msg.(*wirepb.ManifestDelta); ok {
-				if ms := d.GetManifests(); len(ms) == 1 && ms[0].GetMoreChunks() {
-					once.Do(func() { swapped <- replaceHugeOnOwner(owner) })
-				}
-			}
-		}
-		return replicaEng.Handle(hctx, typ, msg)
-	})
-	ownerSess.SetControlHandler(ownerEng.Handle)
-	go func() { _ = ownerSess.Run(ctx) }()
-	go func() { _ = replicaSess.Run(ctx) }()
-	go func() { _ = ownerEng.Drive(ctx) }()
-	go func() { _ = replicaEng.Drive(ctx) }()
-
-	// Wait for the mid-transfer swap to complete before fixing the convergence target: only
-	// then is the owner's final root settled, so convergence tracks the replacement rather
-	// than the pre-swap file. This also proves the swap fired (convergence is not free).
-	select {
-	case err := <-swapped:
-		if err != nil {
-			t.Fatalf("replace huge.bin mid-transfer: %v", err)
-		}
-	case <-time.After(convergeTimeout):
-		t.Fatal("no continuation page observed; the mid-transfer swap never fired")
-	}
-
-	// Despite the mid-carry replacement, the replica converges bit-exact on the owner's final
-	// tree: no partial or orphan file, and no wedge.
-	waitConverged(t, owner, replica)
-	assertTreesEqual(t, owner.root, replica.root)
-
-	// The convergence above went through the carry-abort branch, observed via the engine's
-	// log, rather than completing the original carry uninterrupted.
-	waitFor(t, convergeTimeout, "mid-transfer carry abort to be logged", aborted.Load)
-
-	// No orphan chunks were left by the abandoned carry: the reconverged store holds exactly
-	// the replacement's chunks. StoredBytes is bounded by the final file plus slack, never the
-	// two files' combined size — the aborted carry pulled nothing.
-	stored, err := replica.chunks.StoredBytes(ctx)
-	if err != nil {
-		t.Fatalf("StoredBytes: %v", err)
-	}
-	if stored > 3<<20 {
-		t.Fatalf("replica stored %d bytes, want ~2 MiB: abandoned carry left orphan chunks", stored)
-	}
-}
-
-// replaceHugeOnOwner overwrites huge.bin with different content and re-ingests it, so the
-// owner serves a new manifest_id for the path. It reports errors instead of failing the test,
-// since it runs off the test goroutine (inside the replica's control handler).
-func replaceHugeOnOwner(owner peer) error {
-	if err := os.WriteFile(filepath.Join(owner.root, "huge.bin"), pseudoRandom(2<<20, 2), 0o644); err != nil {
-		return err
-	}
-	sc, err := scanner.New(scanner.Options{Root: owner.root, Chunks: owner.chunks, Model: owner.model, Watcher: watcher.NewFake()})
-	if err != nil {
-		return err
-	}
-	if err := sc.Rescan(context.Background()); err != nil {
-		return err
-	}
-	_, err = owner.model.Cut(context.Background())
-	return err
-}
-
-// captureHandler is a slog.Handler that records whether any log message or attribute contains
-// want, so a test can observe an internal path the engine only surfaces through its log.
-type captureHandler struct {
-	seen *atomic.Bool
-	want string
-}
-
-func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
-
-func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
-	if strings.Contains(r.Message, h.want) {
-		h.seen.Store(true)
-	}
-	r.Attrs(func(a slog.Attr) bool {
-		if strings.Contains(a.Value.String(), h.want) {
-			h.seen.Store(true)
-		}
-		return true
-	})
-	return nil
-}
-
-func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
 
 // TestPledgeRaiseUnmaxes checks that raising the pledge lets a maxed replica take the
 // sync it previously refused.

@@ -169,8 +169,9 @@ func wireEngines(t *testing.T, ctx context.Context, ownerSess, replicaSess *sess
 
 // convergeTimeout bounds the async waits below. Tests exit the instant their condition
 // holds, so it is only reached on a genuine hang; it is kept well above worst-case
-// scheduling latency under -race with t.Parallel() so contention never fails a test.
-const convergeTimeout = 30 * time.Second
+// scheduling latency under `go test -race ./...`, where every package runs at once and
+// these SQLite-backed peers are starved of CPU, so contention never fails a test.
+const convergeTimeout = 120 * time.Second
 
 // waitFor polls until cond holds rather than sleeping a fixed amount, failing with desc on
 // timeout. These tests poll instead of using testing/synctest (the blueprint default for
