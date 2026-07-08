@@ -25,7 +25,7 @@ func TestPledgeDeleteOfOtherFileEscapesPastPendingAdd(t *testing.T) {
 	owner.scan(t)
 	// Room for small+mid, not for a 4 MiB addition, and big.bin alone still overruns the
 	// pledge after mid is gone — so the delete of mid cannot un-max the folder by itself.
-	replica.model.SetQuota(1 << 20)
+	replica.setPledge(1 << 20)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -66,7 +66,7 @@ func TestPledgeDeleteOfOtherFileEscapesPastPendingAdd(t *testing.T) {
 
 	// Raising the pledge lets the held addition land, converging the replica and clearing
 	// the maxed mark — verifying the pin never dropped the skipped add.
-	replica.model.SetQuota(16 << 20)
+	replica.setPledge(16 << 20)
 	waitConverged(t, owner, replica)
 	if maxed, _ := replicaEng.folders[folderID].cfg.Health.Maxed(); maxed {
 		t.Fatal("maxed not cleared after the pledge was raised")
@@ -84,7 +84,7 @@ func TestPledgeNetShrinkAlwaysAdmitted(t *testing.T) {
 
 	writeFile(t, owner.root, "a.bin", pseudoRandom(4<<20, 1))
 	owner.scan(t)
-	replica.model.SetQuota(5 << 20) // holds the 4 MiB file, but not 4 MiB + 3 MiB at once
+	replica.setPledge(5 << 20) // holds the 4 MiB file, but not 4 MiB + 3 MiB at once
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -155,7 +155,7 @@ func TestPledgeCarryTooBigStillPropagatesDelete(t *testing.T) {
 
 	writeFile(t, owner.root, "mid.bin", pseudoRandom(100<<10, 1))
 	owner.scan(t)
-	replica.model.SetQuota(600 << 10) // holds mid, not a 2 MiB file
+	replica.setPledge(600 << 10) // holds mid, not a 2 MiB file
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -236,7 +236,7 @@ func TestPledgeRefusesGrowthThenDeleteEscapes(t *testing.T) {
 
 	writeFile(t, owner.root, "small.bin", pseudoRandom(200<<10, 1))
 	owner.scan(t)
-	replica.model.SetQuota(1 << 20) // room for small.bin, not for a 4 MiB addition
+	replica.setPledge(1 << 20) // room for small.bin, not for a 4 MiB addition
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -279,7 +279,7 @@ func TestPledgeRaiseUnmaxes(t *testing.T) {
 
 	writeFile(t, owner.root, "big.bin", pseudoRandom(4<<20, 3))
 	owner.scan(t)
-	replica.model.SetQuota(1 << 20) // too small for the 4 MiB file
+	replica.setPledge(1 << 20) // too small for the 4 MiB file
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	_, replicaEng := startSync(t, ctx1, owner, replica)
@@ -290,7 +290,7 @@ func TestPledgeRaiseUnmaxes(t *testing.T) {
 	cancel1()
 
 	// Raise the pledge and reconnect: anti-entropy re-checks and now admits the file.
-	replica.model.SetQuota(16 << 20)
+	replica.setPledge(16 << 20)
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	_, replicaEng2 := startSync(t, ctx2, owner, replica)

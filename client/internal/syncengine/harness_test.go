@@ -77,6 +77,14 @@ func (p peer) scan(t *testing.T) {
 	}
 }
 
+// setPledge caps the peer at logical bytes of current data, scaled by the store's real
+// on-disk cost. A current file costs its logical size with reflink and twice that without,
+// so scaling by CurrentDataFactor keeps a test's quota-to-size relationships identical on
+// any filesystem: what fits under reflink still fits, what overruns still overruns.
+func (p peer) setPledge(logical int64) {
+	p.model.SetQuota(p.chunks.CurrentDataFactor() * logical)
+}
+
 func (p peer) currentRoot(t *testing.T) string {
 	t.Helper()
 	r, err := p.model.CurrentRoot(context.Background())
@@ -169,9 +177,8 @@ func wireEngines(t *testing.T, ctx context.Context, ownerSess, replicaSess *sess
 
 // convergeTimeout bounds the async waits below. Tests exit the instant their condition
 // holds, so it is only reached on a genuine hang; it is kept well above worst-case
-// scheduling latency under `go test -race ./...`, where every package runs at once and
-// these SQLite-backed peers are starved of CPU, so contention never fails a test.
-const convergeTimeout = 120 * time.Second
+// scheduling latency under -race with t.Parallel() so contention never fails a test.
+const convergeTimeout = 30 * time.Second
 
 // waitFor polls until cond holds rather than sleeping a fixed amount, failing with desc on
 // timeout. These tests poll instead of using testing/synctest (the blueprint default for
