@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"math/rand/v2"
 	"os"
@@ -80,7 +81,7 @@ func TestScannerPrunesHistoryAtQuota(t *testing.T) {
 	if used > 3*chunk {
 		t.Fatalf("physical usage %d exceeds quota %d; history not pruned+swept", used, 3*chunk)
 	}
-	if got := content(t, cs, mustGet(t, ms, "a.txt").Manifest.Chunks); !equalBytes(got, version(edits-1, chunk)) {
+	if got := content(t, cs, mustGet(t, ms, "a.txt").Manifest.Chunks); !bytes.Equal(got, version(edits-1, chunk)) {
 		t.Fatal("current a.txt is not the latest edit")
 	}
 	// Oldest-first: the earliest edit's history chunk was pruned and swept, the latest survives.
@@ -106,16 +107,4 @@ func chunkPresent(t *testing.T, cs *chunkstore.Store, content []byte) bool {
 		t.Fatalf("Has: %v", err)
 	}
 	return ok
-}
-
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
