@@ -912,6 +912,111 @@ run_quota_gate() {
 	return 1
 }
 
+# run_wedge_gate exercises the replica-side pledge "wedge" over real holepunch (Syncthing #2370
+# class): a replica (B) joins with its own tight -quota. The owner (A) adds a file that pushes B
+# past its cap, so B refuses it and reports MAXED OUT. The owner then deletes a DIFFERENT, already
+# converged file. That deletion must still reach the maxed replica (the escape valve) even though
+# the pending add is still refused and the live data alone still exceeds B's cap. Finally raising
+# B's quota live must let it converge the held-back file and clear MAXED. This is the receive-path
+# invariant the unit tests cover in-process; here it runs the real binaries end to end.
+b_maxed() { ip netns exec clB trove-peer status -dir "$STATE/B" 2>/dev/null | grep -q 'MAXED OUT'; }
+
+run_wedge_gate() {
+	teardown
+	rm -rf "$STATE" "$LOG"
+	mkdir -p "$STATE" "$LOG"
+
+	setup_base
+	setup_side A 192.168.10 100.64.0.10
+	setup_side B 192.168.20 100.64.0.20
+	apply_nat A 192.168.10 prc
+	apply_nat B 192.168.20 prc
+
+	if ! start_coordinator; then return 2; fi
+	local trove=$TROVE_URL j
+
+	local idB keyB
+	idB=$(ip netns exec clB trove-peer identity -dir "$STATE/B" | awk '/node id:/{print $3}')
+	keyB=$(ip netns exec clB trove-peer identity -dir "$STATE/B" | awk '/public key:/{print $3}')
+
+	local SRC="$STATE/A/share" DSTB="$STATE/B/share" group
+	mkdir -p "$SRC" "$DSTB"
+	head -c 153600 /dev/urandom >"$SRC/small.bin"
+	head -c 153600 /dev/urandom >"$SRC/mid.bin"
+
+	group=$(ip netns exec clA trove-peer found -dir "$STATE/A" -root "$SRC" | awk '/group id:/{print $3}')
+	if [ -z "$group" ]; then log "wedge-gate: found failed"; kill $COORD_PID 2>/dev/null; return 2; fi
+	ip netns exec clA trove-peer invite -dir "$STATE/A" -group "$group" -node "$idB" -key "$keyB" >"$LOG/setup" 2>&1
+	# B lends only 1MB. This harness runs on a non-reflink filesystem, so current data costs 2x
+	# on disk: small.bin+mid.bin (300KB → 600KB on disk) fit, but big.bin (450KB) makes the
+	# working set 750KB → 1.5MB on disk, which must be refused even though its logical size fits
+	# under 1MB. That the 2x charge is what refuses it is the physical-accounting guard.
+	ip netns exec clB trove-peer join -dir "$STATE/B" -group "$group" -root "$DSTB" -quota 1MB >>"$LOG/setup" 2>&1
+
+	ip netns exec clA trove-peer run -dir "$STATE/A" -trove "$trove" -listen 0.0.0.0:22000 -debug >"$LOG/A" 2>&1 &
+	local pa=$!
+	ip netns exec clB trove-peer run -dir "$STATE/B" -trove "$trove" -listen 0.0.0.0:22000 -debug >"$LOG/B" 2>&1 &
+	local pb=$!
+
+	# Round 1: both small files fit under the cap and converge.
+	local r1="fail"
+	for j in $(seq 1 90); do
+		if cmp -s "$SRC/small.bin" "$DSTB/small.bin" 2>/dev/null && cmp -s "$SRC/mid.bin" "$DSTB/mid.bin" 2>/dev/null; then r1="ok"; break; fi
+		sleep 1
+	done
+	if [ "$r1" != ok ]; then log "wedge-gate: round 1 convergence FAILED"; report_gate_logs; kill $pa $pb $COORD_PID 2>/dev/null; return 1; fi
+
+	# The owner adds a 450KB file. Its logical size fits under the 1MB pledge, but at the 2x
+	# on-disk cost it does not, so B must refuse it and report MAXED OUT while keeping the
+	# already-converged files. Admitting it here would mean admission charged logical bytes,
+	# not real disk.
+	head -c 460800 /dev/urandom >"$SRC/big.bin"
+	local maxed="fail"
+	for j in $(seq 1 60); do
+		if b_maxed && [ ! -f "$DSTB/big.bin" ]; then maxed="ok"; break; fi
+		sleep 1
+	done
+	if [ "$maxed" != ok ] || [ ! -f "$DSTB/small.bin" ] || [ ! -f "$DSTB/mid.bin" ]; then
+		log "wedge-gate: replica did not refuse-and-report the over-pledge add (maxed=$maxed big=$([ -f "$DSTB/big.bin" ] && echo present || echo absent))"
+		report_gate_logs; kill $pa $pb $COORD_PID 2>/dev/null; return 1
+	fi
+
+	# THE WEDGE: delete a DIFFERENT, already converged file. big.bin stays live and B stays over
+	# its cap, yet the deletion must still propagate to the maxed replica.
+	rm -f "$SRC/mid.bin"
+	local escaped="fail"
+	for j in $(seq 1 60); do
+		if [ ! -f "$DSTB/mid.bin" ]; then escaped="ok"; break; fi
+		sleep 1
+	done
+	# The escape must happen WHILE still maxed with the add still held back, or it is not the wedge.
+	local still_maxed="fail"
+	if b_maxed && [ ! -f "$DSTB/big.bin" ]; then still_maxed="ok"; fi
+	if [ "$escaped" != ok ] || [ "$still_maxed" != ok ]; then
+		log "wedge-gate: delete did not escape past the refused add (escaped=$escaped still_maxed=$still_maxed)"
+		report_gate_logs; kill $pa $pb $COORD_PID 2>/dev/null; return 1
+	fi
+
+	# Recovery: raise B's cap live. It must now converge the held-back file and clear MAXED.
+	ip netns exec clB trove-peer quota -dir "$STATE/B" -group "$group" -quota 16MB >"$LOG/raise" 2>&1
+	local recovered="fail"
+	for j in $(seq 1 90); do
+		if cmp -s "$SRC/big.bin" "$DSTB/big.bin" 2>/dev/null && ! b_maxed; then recovered="ok"; break; fi
+		sleep 1
+	done
+
+	kill $pa $pb $COORD_PID 2>/dev/null
+	wait $pa $pb 2>/dev/null
+
+	if [ "$recovered" = ok ] && [ -f "$DSTB/small.bin" ] && [ ! -f "$DSTB/mid.bin" ]; then
+		log "wedge-gate: PASS (maxed replica refused the over-pledge add, a delete of a different file still escaped to it while maxed, and raising the cap converged the held-back file)"
+		return 0
+	fi
+	log "wedge-gate: FAIL (recovered=$recovered)"
+	report_gate_logs
+	return 1
+}
+
 main() {
 	if ! ip netns add _probe 2>/dev/null; then
 		log "this harness needs --privileged (CAP_NET_ADMIN + netns)"; exit 2
@@ -942,6 +1047,8 @@ main() {
 		run_sync_mode_gate ;;
 	quota-gate)
 		run_quota_gate ;;
+	wedge-gate)
+		run_wedge_gate ;;
 	*)
 		log "unknown SCENARIO ${SCENARIO}"; exit 2 ;;
 	esac

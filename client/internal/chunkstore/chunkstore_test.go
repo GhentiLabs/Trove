@@ -314,6 +314,32 @@ func TestSchemaTooNew(t *testing.T) {
 	}
 }
 
+// TestSchemaMismatchOlder checks an older, incompatible database is rejected rather than
+// silently accepted and then failing on the first missing-column query — the pre-release
+// no-migrations contract, which protects an existing node from a confusing brick.
+func TestSchemaMismatchOlder(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := storage.Open(storage.Options{Path: filepath.Join(dir, "idx.db"), MaxOpenConns: 4})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	s, err := Open(Options{DB: db, BlobDir: filepath.Join(dir, "blobs")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = s.Close()
+
+	if _, err := db.Exec(ctx, `UPDATE meta SET value = ? WHERE key = 'schema_version'`, SchemaVersion-1); err != nil {
+		t.Fatalf("lower version: %v", err)
+	}
+	if _, err := Open(Options{DB: db, BlobDir: filepath.Join(dir, "blobs")}); !errors.Is(err, ErrSchemaMismatch) {
+		t.Fatalf("Open err = %v, want ErrSchemaMismatch", err)
+	}
+}
+
 func TestZeroKeyRejected(t *testing.T) {
 	s, _ := newStore(t, 0)
 	if _, err := s.Put(context.Background(), FolderContext{Encrypted: true}, []byte("x")); !errors.Is(err, ErrZeroKey) {
@@ -989,5 +1015,66 @@ func TestOpenSweepsOrphanObjects(t *testing.T) {
 	}
 	if _, err := s2.Get(ctx, FolderContext{}, refs[0].ID); err != nil {
 		t.Fatalf("committed clone unreadable after reopen: %v", err)
+	}
+}
+
+func TestStoredBytesCountsBlobs(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, 0)
+
+	if sb, err := s.StoredBytes(ctx); err != nil || sb != 0 {
+		t.Fatalf("StoredBytes empty = %d err=%v, want 0", sb, err)
+	}
+	// A physical put lands in a pack blob and is charged.
+	data := genData(1<<20, 33)
+	if _, err := s.Put(ctx, FolderContext{}, data); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	sb, err := s.StoredBytes(ctx)
+	if err != nil {
+		t.Fatalf("StoredBytes: %v", err)
+	}
+	var blobSize int64
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(SUM(size),0) FROM blobs`).Scan(&blobSize); err != nil {
+		t.Fatal(err)
+	}
+	if sb != blobSize || sb <= 0 {
+		t.Fatalf("StoredBytes = %d, want sum of blob sizes %d (> 0)", sb, blobSize)
+	}
+}
+
+// TestStoredBytesCloneCharge checks a clone object is charged only when it is a
+// physical copy (reflink-unsupported filesystem); a reflink clone shares extents
+// with the working file and adds nothing.
+func TestStoredBytesCloneCharge(t *testing.T) {
+	ctx := context.Background()
+	s, dir := newStore(t, 0)
+
+	data := genData(1<<20, 34)
+	path := filepath.Join(dir, "work.bin")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IngestClone(ctx, path); err != nil {
+		t.Fatalf("IngestClone: %v", err)
+	}
+	var size int64
+	var copied int
+	if err := s.db.QueryRow(ctx, `SELECT size, copied FROM objects LIMIT 1`).Scan(&size, &copied); err != nil {
+		t.Fatalf("read object row: %v", err)
+	}
+	if size != int64(len(data)) {
+		t.Fatalf("object size = %d, want %d", size, len(data))
+	}
+	sb, err := s.StoredBytes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := int64(0)
+	if copied == 1 {
+		want = size
+	}
+	if sb != want {
+		t.Fatalf("StoredBytes = %d (copied=%d), want %d", sb, copied, want)
 	}
 }

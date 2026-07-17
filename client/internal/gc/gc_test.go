@@ -355,3 +355,174 @@ func restore(t *testing.T, ms *model.Store, cs *chunkstore.Store, mid manifest.I
 	}
 	return buf.String()
 }
+
+func TestStoredBytesAndChargeable(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	putFile(t, ms, cs, "a.txt", "0123456789")
+	sb, err := cs.StoredBytes(ctx)
+	if err != nil || sb <= 0 {
+		t.Fatalf("StoredBytes = %d err=%v, want > 0", sb, err)
+	}
+	wb, err := ms.WorkingBytes(ctx)
+	if err != nil || wb != 10 {
+		t.Fatalf("WorkingBytes = %d err=%v, want 10", wb, err)
+	}
+	ch, err := Chargeable(ctx, ms, cs)
+	if err != nil || ch != wb+sb {
+		t.Fatalf("Chargeable = %d err=%v, want working+stored %d", ch, err, wb+sb)
+	}
+}
+
+// TestStoredBytesCloneNotDoubleCounted checks a clone-backed current file charges
+// its bytes once: a reflink clone shares extents (stored 0), a physical-copy clone
+// is a full copy (stored == working), never a partial in between.
+func TestStoredBytesCloneNotDoubleCounted(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+	diskPath := filepath.Join(t.TempDir(), "a.bin")
+
+	ingestClone(t, ms, cs, "a.bin", diskPath, genData(1<<20, 7))
+	wb, err := ms.WorkingBytes(ctx)
+	if err != nil || wb != 1<<20 {
+		t.Fatalf("WorkingBytes = %d err=%v, want %d", wb, err, 1<<20)
+	}
+	sb, err := cs.StoredBytes(ctx)
+	if err != nil {
+		t.Fatalf("StoredBytes: %v", err)
+	}
+	if sb != 0 && sb != wb {
+		t.Fatalf("clone StoredBytes = %d, want 0 (reflink) or %d (physical copy)", sb, wb)
+	}
+}
+
+// TestFitToQuotaToleratesRecurringRoot exercises a repeated snapshot root through the
+// prune loop: forgetting one occurrence clears the other the loop later revisits, and
+// current files are never evicted. Physical prune-frees-space (oldest-first) is covered
+// end to end by scanner.TestScannerPrunesHistoryAtQuota, which drives the real
+// clone+promote+blob flow that FitToQuota reclaims.
+func TestFitToQuotaToleratesRecurringRoot(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, ms, cs, "a.txt", "BBBBBBBBBB")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA") // same content as v1 -> recurring root
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snaps, _ := ms.ListSnapshots(ctx); len(snaps) != 3 {
+		t.Fatalf("want 3 snapshots including a recurring root, got %d", len(snaps))
+	}
+
+	ms.SetQuota(1) // impossibly small: forgets every snapshot without crashing on the dup
+	if _, err := FitToQuota(ctx, ms, cs, time.Now().Add(time.Minute)); !errors.Is(err, model.ErrQuotaExceeded) {
+		t.Fatalf("FitToQuota err = %v, want ErrQuotaExceeded", err)
+	}
+	if !has(t, cs, "AAAAAAAAAA") {
+		t.Fatal("current file evicted; only history may be dropped")
+	}
+}
+
+// TestDeleteChunksSkipsReReferencedVictim checks the last_seen cutoff that FitToTarget and
+// Sweep both lean on: a victim whose last_seen is not strictly below the cutoff — a chunk a
+// concurrent session re-referenced after the sweep selected it — is spared, while the same
+// victim is collected once the cutoff moves past its last_seen. The FitToTarget tests above
+// pass now.Add(time.Minute), so every chunk is comfortably eligible and this guard is never
+// exercised through that path.
+func TestDeleteChunksSkipsReReferencedVictim(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	// Retain history so forgetting S1 makes v1's chunk a genuine, unreachable GC victim.
+	putFile(t, ms, cs, "a.txt", "version one")
+	s1, _ := ms.Cut(ctx)
+	putFile(t, ms, cs, "a.txt", "a different second version")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.Forget(ctx, s1); err != nil {
+		t.Fatal(err)
+	}
+
+	victim := chunkID("version one")
+	var lastSeen int64
+	found := false
+	for stat, err := range cs.IterChunks(ctx) {
+		if err != nil {
+			t.Fatalf("IterChunks: %v", err)
+		}
+		if stat.ID == victim {
+			lastSeen, found = stat.LastSeen, true
+		}
+	}
+	if !found {
+		t.Fatal("victim chunk not present before the delete")
+	}
+
+	// A cutoff no newer than the victim's last_seen models a chunk re-referenced after the
+	// sweep chose it as a victim: DeleteChunks must spare it (the guard is last_seen < cutoff).
+	if n, err := cs.DeleteChunks(ctx, []hasher.ChunkID{victim}, lastSeen); err != nil || n != 0 {
+		t.Fatalf("DeleteChunks at cutoff==last_seen deleted %d (err %v), want 0", n, err)
+	}
+	if !has(t, cs, "version one") {
+		t.Fatal("re-referenced victim deleted despite the cutoff guard")
+	}
+
+	// Once the cutoff passes its last_seen, the same victim is collected — proving the
+	// survival above was the guard, not an inability to delete.
+	if n, err := cs.DeleteChunks(ctx, []hasher.ChunkID{victim}, lastSeen+1); err != nil || n != 1 {
+		t.Fatalf("DeleteChunks past last_seen deleted %d (err %v), want 1", n, err)
+	}
+	if has(t, cs, "version one") {
+		t.Fatal("victim not collected once the cutoff passed its last_seen")
+	}
+}
+
+func TestFitToQuotaRejectsWhenCurrentExceeds(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA")
+	putFile(t, ms, cs, "b.txt", "BBBBBBBBBB")
+	ms.SetQuota(1) // no history to drop and current alone is over
+
+	used, err := FitToQuota(ctx, ms, cs, time.Now().Add(time.Minute))
+	if !errors.Is(err, model.ErrQuotaExceeded) {
+		t.Fatalf("FitToQuota err = %v, want ErrQuotaExceeded", err)
+	}
+	if used <= 1 {
+		t.Fatalf("reported used %d should reflect the over-quota current data", used)
+	}
+	if !has(t, cs, "AAAAAAAAAA") || !has(t, cs, "BBBBBBBBBB") {
+		t.Fatal("current files were evicted; only history may be dropped")
+	}
+}
+
+func TestFitToQuotaUnlimited(t *testing.T) {
+	ctx := context.Background()
+	ms, cs := newStores(t)
+	putFile(t, ms, cs, "a.txt", "AAAAAAAAAA")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, ms, cs, "a.txt", "BBBBBBBBBB")
+	if _, err := ms.Cut(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Quota 0 = unlimited: nothing is pruned.
+	if _, err := FitToQuota(ctx, ms, cs, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("FitToQuota unlimited: %v", err)
+	}
+	snaps, err := ms.ListSnapshots(ctx)
+	if err != nil || len(snaps) != 2 {
+		t.Fatalf("snapshots = %d err=%v, want 2 (unlimited never prunes)", len(snaps), err)
+	}
+}

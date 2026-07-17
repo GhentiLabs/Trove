@@ -130,7 +130,7 @@ Data flows *down* on write (file → chunks → store) and *up* on read (chunks 
 - **Forget vs sweep:** forgetting a snapshot (dropping its rows) is cheap and frequent; sweeping (reclaiming chunks, deleting wholly-dead blob files) is expensive and infrequent. An interrupted sweep is safe — it only ever deletes provably-unreachable, past-grace chunks in independent transactions.
 
 ### 3.4 Quota accounting
-- Per folder, account *logical* bytes (sum of unique chunk sizes referenced), accepting physical usage is lower due to dedup. Track pledged capacity and current usage; expose to policy (L9) for enforcement and pruning.
+- Per folder, account *physical* bytes on disk — the working files plus the stored chunks (pack blobs and physical-copy clones; reflink clones share extents and cost nothing extra), excluding the index databases. `gc.Chargeable` is the single source of truth; usage is derived from authoritative metadata by SQL sum, never a side-channel counter. Track pledged capacity and current usage; expose to policy (L9) for admission control and pruning.
 
 ---
 
@@ -340,8 +340,9 @@ The engine is designed N-aware and conflict-aware throughout, but **execution sh
 1. **1× storage is reflink/CoW clones, not virtual backing.** Current data is stored as copy-on-write clones of the working files (`clonefile`/`FICLONE`, with a physical-copy fallback), which survive in-place overwrites without a `Promote`-before-write; the §1.4 virtual-pointer machinery was pruned as unused. See `docs/m7-storage-optimization-design.md`.
 2. **History is packed first-party at the moment of change** (promote-on-supersede): superseded chunks a retained snapshot still pins are lifted from the clone into deduped pack blobs during ingest/apply, not by a deferred compaction pass. A consequence: clones (current data) are plaintext at rest even in encrypted folders; history packs, transit, and holder blobs stay sealed.
 3. **Modes are `KeepHistory` backup vs sync-only**, chosen by the data owner at `found`/`join` (`-sync`), replacing §9's four-mode list; one-way drop+re-pull did not ship as a mode.
-4. **Quota is per node** — a cap on what this node lends (`QuotaBytes` per folder, `PruneHistoryToFit` in the model), not a group-wide policy.
+4. **Quota is per node** — a cap on what this node lends (`QuotaBytes` per folder), not a group-wide policy.
 5. **The local control API shipped separately, as the start of M8**: the daemon serves a control socket (`<state-dir>/control.sock`) that the CLI drives, so folder mutations (found/join/invite/quota/remove) take effect on the running daemon without a restart.
+6. **Pledges are hard (M8):** accounting is physical, not logical (`gc.Chargeable`), and enforcement is admission control before data lands, not prune-after. A replica refuses a delta page whose new chunks cannot fit its pledge even after pruning all history, holds its last-good state, and reports maxed in `status`; a shrinking change (deletion) is always admitted, so the folder owner can delete to make room. A holder rejects an over-pledge put with a typed wire status the writer surfaces. Admission charges real on-disk bytes: a current file costs its size on a reflink filesystem and twice that where the clone is a physical copy, so a node never exceeds its pledge on any filesystem — without reflink the pledge simply holds proportionally less current data rather than being overrun.
 
 **M8 — Surface & hardening.** Web UI (P2P-pure), Linux support, parallel-transfer tuning, then the deterministic simulation harness (§13.4). I think i may also build out a rust UI for this. Lets talk and see where we are at here 
 

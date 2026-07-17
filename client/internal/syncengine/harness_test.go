@@ -77,6 +77,14 @@ func (p peer) scan(t *testing.T) {
 	}
 }
 
+// setPledge caps the peer at logical bytes of current data, scaled by the store's real
+// on-disk cost. A current file costs its logical size with reflink and twice that without,
+// so scaling by CurrentDataFactor keeps a test's quota-to-size relationships identical on
+// any filesystem: what fits under reflink still fits, what overruns still overruns.
+func (p peer) setPledge(logical int64) {
+	p.model.SetQuota(p.chunks.CurrentDataFactor() * logical)
+}
+
 func (p peer) currentRoot(t *testing.T) string {
 	t.Helper()
 	r, err := p.model.CurrentRoot(context.Background())
@@ -153,7 +161,7 @@ func wireEngines(t *testing.T, ctx context.Context, ownerSess, replicaSess *sess
 	}
 	coord := NewCoordinator(folderID, replica.fc, replica.chunks, 0, nil)
 	replicaEng, err = New(Options{Session: replicaSess, Folders: []FolderConfig{{
-		FolderID: folderID, Role: RoleReader, Root: replica.root, FolderCtx: replica.fc, Model: replica.model, Chunks: replica.chunks, Coord: coord, AuthorWriter: replica.authorWriter,
+		FolderID: folderID, Role: RoleReader, Root: replica.root, FolderCtx: replica.fc, Model: replica.model, Chunks: replica.chunks, Coord: coord, AuthorWriter: replica.authorWriter, Health: &FolderHealth{},
 	}}})
 	if err != nil {
 		t.Fatalf("replica engine: %v", err)

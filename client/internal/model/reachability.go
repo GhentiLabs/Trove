@@ -93,6 +93,19 @@ func (s *Store) LogicalBytes(ctx context.Context) (int64, error) {
 	return s.logicalBytesFor(ctx, `SELECT manifest_id FROM manifests WHERE deleted = 0`)
 }
 
+// WorkingBytes sums the on-disk size of the folder's current files: the working
+// tree this node materializes. Directories and symlinks contribute their small
+// recorded size. This is the working-file half of the quota charge; the chunk
+// store's StoredBytes is the other half.
+func (s *Store) WorkingBytes(ctx context.Context) (int64, error) {
+	var total int64
+	if err := s.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(size), 0) FROM manifests WHERE deleted = 0`).Scan(&total); err != nil {
+		return 0, fmt.Errorf("model: working bytes: %w", err)
+	}
+	return total, nil
+}
+
 // logicalBytesFor sums the distinct plaintext chunk lengths the selected manifests reference.
 func (s *Store) logicalBytesFor(ctx context.Context, manifestIDs string) (int64, error) {
 	var total int64

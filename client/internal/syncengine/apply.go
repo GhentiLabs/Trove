@@ -7,35 +7,40 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/GhentiLabs/Trove/client/internal/chunkstore"
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/hasher"
 	"github.com/GhentiLabs/Trove/client/internal/manifest"
 	"github.com/GhentiLabs/Trove/client/internal/model"
-	"github.com/GhentiLabs/Trove/client/internal/wire/wirepb"
 )
 
-// apply reconciles a delta: the model resolves the incoming batch against local
-// versions, this stages the winners under tmpDirName and renames them into place,
-// then the model commits and advances the cursor. The destination is never written
-// directly, and a crash before the commit re-applies idempotently on restart.
-func (fs *folderState) apply(ctx context.Context, batch []model.RemoteManifest, delta *wirepb.ManifestDelta) error {
+// applyAt reconciles a batch, persisting the peer cursor at highWater rather than the
+// page's own high-water. When a page is only partially applied (its net-growth manifests
+// refused for the pledge), the salvaged deletions/shrinks commit at the pinned high-water
+// so the cursor never advances past the refused change. The model resolves the incoming
+// batch against local versions, this stages the winners under tmpDirName and renames them
+// into place, then the model commits and advances the cursor. The destination is never
+// written directly, and a crash before the commit re-applies idempotently on restart.
+func (fs *folderState) applyAt(ctx context.Context, batch []model.RemoteManifest, epoch uint64, highWater int64) error {
 	batch = fs.writerAuthored(ctx, batch)
 	var superseded []hasher.ChunkID
 	err := fs.cfg.Model.ApplyRemote(ctx, fs.cfg.FolderID, fs.eng.sess.PeerNodeID(),
-		delta.GetIndexEpochId(), delta.GetHighWaterSequence(), batch, func(apply []model.RemoteManifest) error {
+		epoch, highWater, batch, func(apply []model.RemoteManifest) error {
 			superseded = fs.supersededChunks(ctx, apply)
 			return fs.materializeBatch(ctx, apply)
 		})
 	if err != nil {
 		return err
 	}
-	if err := fs.cfg.Model.PruneHistoryToFit(ctx); err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
-		fs.eng.log.Warn("syncengine: prune history to fit quota", "folder", fs.cfg.FolderID, "err", err)
-	}
-	// Best-effort: a crash here leaves the superseded chunks as clones until their
-	// snapshot is forgotten and GC reclaims them; the apply does not re-run.
+	// Promote first, so history lives in pack blobs before the fit loop forgets the
+	// snapshots that pin it. Best-effort: a crash here leaves the superseded chunks
+	// as clones until their snapshot is forgotten and GC reclaims them.
 	fs.promoteSuperseded(ctx, superseded)
+	if _, err := gc.FitToQuota(ctx, fs.cfg.Model, fs.cfg.Chunks, time.Now()); err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
+		fs.eng.log.Warn("syncengine: fit folder to quota", "folder", fs.cfg.FolderID, "err", err)
+	}
 	return nil
 }
 

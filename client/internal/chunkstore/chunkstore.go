@@ -52,6 +52,9 @@ var (
 	ErrNoKey = errors.New("chunkstore: chunk is encrypted but no key was provided")
 	// ErrSchemaTooNew is returned when the database was written by a newer binary.
 	ErrSchemaTooNew = errors.New("chunkstore: database schema newer than this binary")
+	// ErrSchemaMismatch is returned when the database was written by an older,
+	// incompatible schema. Pre-release there are no migrations: delete the state dir.
+	ErrSchemaMismatch = errors.New("chunkstore: incompatible database schema; delete the folder state and resync")
 	// ErrZeroKey is returned when encryption is requested with a zero master key.
 	ErrZeroKey = errors.New("chunkstore: encryption requested with a zero master key")
 	// ErrCorruptIndex is returned when an index row is implausible, e.g. a stored
@@ -66,7 +69,7 @@ const maxStoredLen = chunker.MaxSize + 1024
 
 // SchemaVersion is the chunkindex database layout version. Open rejects a
 // database written by a newer binary.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -92,7 +95,9 @@ CREATE TABLE IF NOT EXISTS blobs (
 );
 CREATE TABLE IF NOT EXISTS objects (
 	object_id INTEGER PRIMARY KEY,
-	path      TEXT NOT NULL
+	path      TEXT    NOT NULL,
+	size      INTEGER NOT NULL DEFAULT 0,
+	copied    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS chunks_by_object ON chunks(object_id) WHERE object_id IS NOT NULL;`
 
@@ -122,6 +127,9 @@ type Store struct {
 	nextObjectID int64
 	target       int64
 
+	cloneFn       func(src, dst string) error // clone primitive, injectable in tests
+	curDataFactor int64                       // 1 with reflink, 2 when clones are physical copies
+
 	physicalOnce sync.Once // guards the one-time "reflink unsupported" warning
 }
 
@@ -135,6 +143,14 @@ type Options struct {
 	ObjectDir      string
 	Logger         *slog.Logger
 	BlobTargetSize int64
+	// Root is the folder root that current files are cloned from. The store checks whether
+	// it shares a filesystem with ObjectDir to know a current file's real on-disk cost (a
+	// root on a separate filesystem always costs a physical copy). Empty skips that check.
+	Root string
+
+	// cloneFn overrides the copy-on-write clone primitive so a test can force the
+	// physical-copy path; production leaves it nil and uses the platform clone.
+	cloneFn func(src, dst string) error
 }
 
 // Open prepares the store, ensuring the schema and recovering any pack blob that
@@ -167,11 +183,53 @@ func Open(opts Options) (*Store, error) {
 	if target <= 0 {
 		target = BlobTargetSize
 	}
-	s := &Store{db: opts.DB, dir: opts.BlobDir, objectDir: objectDir, log: log, nextID: 1, nextObjectID: 1, target: target}
+	cloneFn := opts.cloneFn
+	if cloneFn == nil {
+		cloneFn = clone
+	}
+	s := &Store{db: opts.DB, dir: opts.BlobDir, objectDir: objectDir, log: log, nextID: 1, nextObjectID: 1, target: target, cloneFn: cloneFn}
+	s.curDataFactor = 1
+	if !probeReflink(cloneFn, opts.Root, objectDir) {
+		s.curDataFactor = 2
+	}
 	if err := s.init(context.Background()); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// CurrentDataFactor is how many times its logical size a current file costs on disk: 1
+// when the filesystem supports reflink (the store clones each working file, sharing its
+// extents for ~0 extra disk), 2 when it does not (the clone is a physical copy). Quota
+// admission multiplies a folder's working-set size by this to charge real on-disk bytes,
+// so a pledge is never exceeded on a filesystem that stores current data twice.
+func (s *Store) CurrentDataFactor() int64 { return s.curDataFactor }
+
+// probeReflink reports whether a current file cloned from root into objectDir will share
+// extents (reflink) rather than cost a full physical copy. That needs both on one
+// filesystem AND that filesystem supporting copy-on-write, so it first checks root and
+// objectDir share a device (a different-filesystem root always copies), then that a clone
+// within objectDir actually reflinks. An empty root skips the cross-filesystem check, and
+// any failure assumes no reflink, the safe assumption for a hard pledge.
+func probeReflink(cloneFn func(src, dst string) error, root, objectDir string) bool {
+	if root != "" {
+		if same, err := sameFilesystem(root, objectDir); err != nil || !same {
+			return false
+		}
+	}
+	src := filepath.Join(objectDir, ".reflink-probe.src")
+	dst := filepath.Join(objectDir, ".reflink-probe.dst")
+	_ = os.Remove(src)
+	_ = os.Remove(dst)
+	if err := os.WriteFile(src, []byte{0}, 0o600); err != nil {
+		return false
+	}
+	defer func() { _ = os.Remove(src) }()
+	cloned, err := cloneOrCopyWith(cloneFn, src, dst)
+	if err == nil {
+		_ = os.Remove(dst)
+	}
+	return err == nil && cloned
 }
 
 func (s *Store) init(ctx context.Context) error {
@@ -194,8 +252,11 @@ func (s *Store) init(ctx context.Context) error {
 		if _, err := fmt.Sscanf(v, "%d", &stored); err != nil {
 			return fmt.Errorf("chunkstore: unreadable schema_version %q: %w", v, err)
 		}
-		if stored > SchemaVersion {
+		switch {
+		case stored > SchemaVersion:
 			return fmt.Errorf("%w: found %d, support %d", ErrSchemaTooNew, stored, SchemaVersion)
+		case stored < SchemaVersion:
+			return fmt.Errorf("%w: found %d, support %d", ErrSchemaMismatch, stored, SchemaVersion)
 		}
 		return nil
 	}); err != nil {
@@ -499,11 +560,12 @@ func (s *Store) IngestClone(ctx context.Context, srcPath string) ([]manifest.Chu
 		}
 	}()
 
-	cloned, err := cloneOrCopy(srcPath, objPath)
+	cloned, err := cloneOrCopyWith(s.cloneFn, srcPath, objPath)
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: clone %q: %w", srcPath, err)
 	}
-	if !cloned {
+	copied := !cloned
+	if copied {
 		s.physicalOnce.Do(func() {
 			s.log.Warn("chunkstore: filesystem does not support reflink; using a physical copy, so current data costs about 2x disk")
 		})
@@ -524,7 +586,11 @@ func (s *Store) IngestClone(ctx context.Context, srcPath string) ([]manifest.Chu
 		// An empty file has no chunks and needs no object.
 		return refs, nil
 	}
-	if err := s.indexCloneRows(ctx, objID, objPath, crefs); err != nil {
+	var size int64
+	for _, r := range crefs {
+		size += int64(r.length)
+	}
+	if err := s.indexCloneRows(ctx, objID, objPath, crefs, size, copied); err != nil {
 		return nil, err
 	}
 	committed = true
@@ -568,12 +634,12 @@ func chunkObject(path string) ([]manifest.ChunkRef, []cloneRef, error) {
 
 // indexCloneRows commits the object row and points each chunk at its range in one
 // transaction, re-pointing existing chunks off any prior backing.
-func (s *Store) indexCloneRows(ctx context.Context, objID int64, objPath string, refs []cloneRef) error {
+func (s *Store) indexCloneRows(ctx context.Context, objID int64, objPath string, refs []cloneRef, size int64, copied bool) error {
 	now := time.Now().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.db.WithTx(ctx, func(tx *storage.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO objects (object_id, path) VALUES (?, ?)`, objID, objPath); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO objects (object_id, path, size, copied) VALUES (?, ?, ?, ?)`, objID, objPath, size, copied); err != nil {
 			return err
 		}
 		for _, r := range refs {
@@ -967,6 +1033,22 @@ func (s *Store) ReclaimBlobs(ctx context.Context) (int, error) {
 		}
 	}
 	return len(dead), nil
+}
+
+// StoredBytes is the physical bytes this folder's chunk store charges against a
+// quota: every pack blob plus any physical-copy clone object. Reflink clones share
+// their extents with the working files (counted separately) and cost nothing here.
+func (s *Store) StoredBytes(ctx context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var blobs, objects int64
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(SUM(size), 0) FROM blobs`).Scan(&blobs); err != nil {
+		return 0, fmt.Errorf("chunkstore: sum blobs: %w", err)
+	}
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(SUM(size), 0) FROM objects WHERE copied = 1`).Scan(&objects); err != nil {
+		return 0, fmt.Errorf("chunkstore: sum copied objects: %w", err)
+	}
+	return blobs + objects, nil
 }
 
 // ReclaimObjects deletes clone objects that no longer back any chunk, along with

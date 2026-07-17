@@ -161,6 +161,13 @@ func (c *Coordinator) pull(ctx context.Context, refs []manifest.ChunkRef, source
 	if len(want) == 0 {
 		return nil
 	}
+	// The declared length is what pledge admission charged for this chunk, so the fetched
+	// bytes must match it: a manifest that under-states a chunk's size must not be able to
+	// slip a larger chunk past the pledge.
+	lengthByID := make(map[hasher.ChunkID]int64, len(refs))
+	for _, r := range refs {
+		lengthByID[r.ID] = r.Length
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -181,7 +188,7 @@ func (c *Coordinator) pull(ctx context.Context, refs []manifest.ChunkRef, source
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if err := c.fetch(ctx, id, sourceID); err != nil {
+			if err := c.fetch(ctx, id, lengthByID[id], sourceID); err != nil {
 				once.Do(func() { firstErr = err; cancel() })
 			}
 		})
@@ -219,7 +226,7 @@ func (c *Coordinator) missing(ctx context.Context, refs []manifest.ChunkRef) ([]
 // fetch tries each source in turn until one delivers the chunk; the delta source is always
 // the final fallback. A per-attempt timeout re-issues a stalled chunk to the next
 // source.
-func (c *Coordinator) fetch(ctx context.Context, id hasher.ChunkID, sourceID string) error {
+func (c *Coordinator) fetch(ctx context.Context, id hasher.ChunkID, expectLen int64, sourceID string) error {
 	sources := c.order(sourceID)
 	if len(sources) == 0 {
 		return fmt.Errorf("syncengine: no sources for chunk %s", id)
@@ -230,7 +237,7 @@ func (c *Coordinator) fetch(ctx context.Context, id hasher.ChunkID, sourceID str
 			return ctx.Err()
 		}
 		attempt, cancel := context.WithTimeout(ctx, chunkAttemptTimeout)
-		err := c.fetchFrom(attempt, src.conn, id)
+		err := c.fetchFrom(attempt, src.conn, id, expectLen)
 		cancel()
 		if err == nil {
 			return nil
@@ -242,7 +249,7 @@ func (c *Coordinator) fetch(ctx context.Context, id hasher.ChunkID, sourceID str
 
 // fetchFrom pulls and stores one verified chunk from a single source. Storing before
 // any manifest references it keeps it above the sweep's grace cutoff.
-func (c *Coordinator) fetchFrom(ctx context.Context, conn netio.Conn, id hasher.ChunkID) error {
+func (c *Coordinator) fetchFrom(ctx context.Context, conn netio.Conn, id hasher.ChunkID, expectLen int64) error {
 	s, err := conn.OpenStream(ctx)
 	if err != nil {
 		return fmt.Errorf("syncengine: open data stream: %w", err)
@@ -269,6 +276,9 @@ func (c *Coordinator) fetchFrom(ctx context.Context, conn netio.Conn, id hasher.
 	buf := make([]byte, length)
 	if _, err := io.ReadFull(s, buf); err != nil {
 		return fmt.Errorf("syncengine: read chunk %s: %w", id, err)
+	}
+	if expectLen > 0 && int64(len(buf)) != expectLen {
+		return fmt.Errorf("%w: %s declared %d, served %d", errChunkLength, id, expectLen, len(buf))
 	}
 	if hasher.Sum(buf) != id {
 		return fmt.Errorf("%w: %s", errChunkVerify, id)

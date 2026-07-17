@@ -168,7 +168,7 @@ func TestResponsiveOfferGatesByVerifier(t *testing.T) {
 
 // TestHolderStoresForPeer checks the holder serves exactly the held folders shared on a session.
 func TestHolderStoresForPeer(t *testing.T) {
-	store, err := holder.Open(t.TempDir())
+	store, err := holder.Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder.Open: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestPersistHolderVerifiers(t *testing.T) {
 	}
 	verifier := crypto.FolderVerifier(testMasterKey(0x6e), group)
 
-	store, err := holder.Open(t.TempDir())
+	store, err := holder.Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("holder.Open: %v", err)
 	}

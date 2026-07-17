@@ -67,6 +67,7 @@ var (
 
 	errChunkUnavailable = errors.New("syncengine: chunk unavailable from owner")
 	errChunkVerify      = errors.New("syncengine: chunk failed hash verification")
+	errChunkLength      = errors.New("syncengine: chunk length does not match its manifest")
 )
 
 // Role is a folder's membership tier on this node. Both tiers announce, serve, and
@@ -99,6 +100,56 @@ type FolderConfig struct {
 	// SkipClone leaves materialized files un-cloned. The transient recovery store
 	// sets it, since its chunks are discarded.
 	SkipClone bool
+	// Health, when set, records whether this folder is maxed out (its pledge cannot
+	// hold the latest sync). Shared across the folder's sessions; nil disables tracking.
+	Health *FolderHealth
+}
+
+// FolderHealth is a folder's live enforcement state, shared across its peer sessions.
+// The maxed state is tracked per peer: a folder that cannot hold one peer's latest sync
+// is maxed even while it converges cleanly with another, and each peer's session only
+// clears its own entry, so no session's progress masks another's shortfall.
+type FolderHealth struct {
+	mu    sync.Mutex
+	peers map[string]int64 // peer node id -> shortfall bytes; an entry means maxed for that peer
+}
+
+// Maxed reports whether the folder could not take some peer's latest sync within its
+// pledge, and the largest such shortfall.
+func (h *FolderHealth) Maxed() (bool, int64) {
+	if h == nil {
+		return false, 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var short int64
+	for _, s := range h.peers {
+		if s > short {
+			short = s
+		}
+	}
+	return len(h.peers) > 0, short
+}
+
+func (h *FolderHealth) setMaxed(peer string, shortfall int64) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.peers == nil {
+		h.peers = make(map[string]int64)
+	}
+	h.peers[peer] = shortfall
+}
+
+func (h *FolderHealth) clear(peer string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.peers, peer)
 }
 
 // Options configures an Engine bound to one Active session.

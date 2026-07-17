@@ -13,6 +13,7 @@ import (
 
 	"github.com/GhentiLabs/Trove/client/internal/config"
 	"github.com/GhentiLabs/Trove/client/internal/control"
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/membership"
 	"github.com/GhentiLabs/Trove/client/internal/model"
 	"github.com/GhentiLabs/Trove/client/internal/peermgr"
@@ -89,11 +90,27 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 		ID: f.ShareID, Role: b.roleOf(ctx, f), Root: f.Root,
 		Encrypted: f.Encrypted, Holder: f.Holder, KeepHistory: f.KeepHistory, QuotaBytes: f.QuotaBytes,
 	}
+	if f.Holder {
+		if rt != nil {
+			if hs := rt.holders[f.ShareID]; hs != nil {
+				cf.Synced = true
+				cf.UsedBytes = hs.Used()
+				// Strictly over, matching the sync side and the holder's own Put, which
+				// refuses only once a blob would push it past the pledge: exactly at the
+				// cap is full, not over.
+				if f.QuotaBytes > 0 && cf.UsedBytes > f.QuotaBytes {
+					cf.Maxed = true
+					cf.ShortBytes = cf.UsedBytes - f.QuotaBytes
+				}
+			}
+		}
+		return cf, nil
+	}
 	fc := runtimeFolder(rt, f.ShareID)
 	if fc == nil {
 		return cf, nil
 	}
-	used, err := fc.Model.ReachableLogicalBytes(ctx)
+	used, err := gc.Chargeable(ctx, fc.Model, fc.Chunks)
 	if err != nil {
 		return control.Folder{}, err
 	}
@@ -103,6 +120,13 @@ func (b controlBackend) folderStatus(ctx context.Context, rt *syncRuntime, f con
 	}
 	cf.Synced = true
 	cf.UsedBytes = used
+	cf.Maxed, cf.ShortBytes = fc.Health.Maxed()
+	// A node over its own pledge is maxed even if the sync engine never refused a pull —
+	// e.g. an owner whose own working set exceeds the pledge (its files cannot be evicted).
+	if !cf.Maxed && f.QuotaBytes > 0 && used > f.QuotaBytes {
+		cf.Maxed = true
+		cf.ShortBytes = used - f.QuotaBytes
+	}
 	for _, r := range receipts {
 		cf.Receipts = append(cf.Receipts, control.Receipt{PeerID: r.PeerID, HighWater: r.HighWater, SyncedAt: r.SyncedAt})
 	}
@@ -277,9 +301,14 @@ func (b controlBackend) SetQuota(ctx context.Context, folderID string, quota int
 	}
 	var out control.Folder
 	err = b.s.withRuntime(func(rt *syncRuntime, _ *peermgr.Manager) error {
+		if rt != nil {
+			if hs := rt.holders[f.ShareID]; hs != nil {
+				hs.SetQuota(quota)
+			}
+		}
 		if fc := runtimeFolder(rt, f.ShareID); fc != nil {
 			fc.Model.SetQuota(quota)
-			if err := fc.Model.PruneHistoryToFit(ctx); errors.Is(err, model.ErrQuotaExceeded) {
+			if _, err := gc.FitToQuota(ctx, fc.Model, fc.Chunks, time.Now()); errors.Is(err, model.ErrQuotaExceeded) {
 				out.QuotaWarning = "current data alone exceeds the quota; history was pruned but nothing more can be freed"
 			} else if err != nil {
 				return err

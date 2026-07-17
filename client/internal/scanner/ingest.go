@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
+	"github.com/GhentiLabs/Trove/client/internal/gc"
 	"github.com/GhentiLabs/Trove/client/internal/hasher"
 	"github.com/GhentiLabs/Trove/client/internal/manifest"
 	"github.com/GhentiLabs/Trove/client/internal/model"
@@ -91,13 +93,14 @@ func (s *Scanner) ingest(ctx context.Context, paths iter.Seq[string]) error {
 	workers.Wait()
 	close(resCh)
 	<-committed
-	if err := s.model.PruneHistoryToFit(ctx); err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
-		s.log.Warn("prune history to fit quota", "err", err)
-	}
 	// Promote once for the whole scan, after every manifest is committed: a chunk
 	// that merely moved between two files in this scan is still current and is not
-	// promoted, and the per-chunk work does not stall the commit pipeline.
+	// promoted, and the per-chunk work does not stall the commit pipeline. Promote
+	// before fitting, so history lives in pack blobs before the fit loop forgets it.
 	s.promoteSuperseded(ctx, superseded)
+	if _, err := gc.FitToQuota(ctx, s.model, s.chunks, time.Now()); err != nil && !errors.Is(err, model.ErrQuotaExceeded) {
+		s.log.Warn("fit folder to quota", "err", err)
+	}
 	return ctx.Err()
 }
 

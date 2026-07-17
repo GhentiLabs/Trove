@@ -11,7 +11,7 @@ import (
 // folder it does serve, returns ErrNotFound rather than a generic failure.
 func TestServeGetNotFound(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestServeUnknownFolderOps(t *testing.T) {
 // requests once earlier ones drain, so a peer cannot exhaust it by opening many streams.
 func TestServeShedExcessStreams(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(t.TempDir())
+	store, err := Open(t.TempDir(), 0)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -78,5 +78,34 @@ func TestServeShedExcessStreams(t *testing.T) {
 		if string(got) != "v" {
 			t.Fatalf("get %d = %q, want v", i, got)
 		}
+	}
+}
+
+// TestServePutPledgeFullOverWire checks the pledge-full refusal survives the round-trip: a
+// put that would push a folder past a holder's quota maps to StatusPledgeFull on the server
+// and back to holder.ErrPledgeFull at the caller, not a generic failure. The store-level
+// refusal is covered by TestStorePledgeEnforced; this exercises the wire mapping on top of it.
+func TestServePutPledgeFullOverWire(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir(), 100)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	const fid = "fid"
+	var seed, over [crypto.BlindIDLen]byte
+	seed[0], over[0] = 0x1, 0x2
+	if err := store.Put(seed, make([]byte, 60)); err != nil {
+		t.Fatalf("seed put: %v", err)
+	}
+	holderConn, peerConn := connPair(t, ctx)
+	go NewServer(map[string]*Store{fid: store}, allowAll, nil).Serve(ctx, holderConn)
+
+	// A second 60-byte blob totals 120 > 100: the holder refuses it, and the caller must see
+	// ErrPledgeFull so it can report the folder maxed rather than treat it as a lost write.
+	if err := PutBlobOverConn(peerConn, fid)(ctx, over, make([]byte, 60)); !errors.Is(err, ErrPledgeFull) {
+		t.Fatalf("over-pledge put err = %v, want ErrPledgeFull", err)
+	}
+	if store.Has(over) {
+		t.Fatal("refused blob was stored")
 	}
 }
