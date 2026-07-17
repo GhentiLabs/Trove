@@ -297,6 +297,23 @@ func (b controlBackend) SetQuota(ctx context.Context, folderID string, quota int
 }
 
 func (b controlBackend) Remove(ctx context.Context, folderID string, purge bool) error {
+	if err := b.removeFolder(ctx, folderID); err != nil {
+		return err
+	}
+	// The reload above tore down the old stack and closed the folder's stores, so a purge
+	// deletes quiescent files. It no longer touches the holder/sync-mix invariant, so it runs
+	// without cfgMu held rather than blocking the control plane on a potentially large delete.
+	if purge {
+		if err := os.RemoveAll(filepath.Join(b.s.opts.StateDir, "folders", folderID)); err != nil {
+			return fmt.Errorf("node: purge folder state: %w", err)
+		}
+	}
+	return nil
+}
+
+// removeFolder drops folderID from config and rebuilds the sync stack, under cfgMu so the
+// holder/sync-mix invariant stays serialized with concurrent found/join.
+func (b controlBackend) removeFolder(ctx context.Context, folderID string) error {
 	b.s.cfgMu.Lock()
 	defer b.s.cfgMu.Unlock()
 	if _, err := b.s.opts.Config.GetFolder(ctx, folderID); err != nil {
@@ -308,15 +325,5 @@ func (b controlBackend) Remove(ctx context.Context, folderID string, purge bool)
 	if err := b.s.opts.Config.RemoveFolder(ctx, folderID); err != nil {
 		return err
 	}
-	// The reload ack means the old stack is torn down and the folder's stores are
-	// closed, so a purge deletes quiescent files.
-	if err := b.s.requestReload(ctx); err != nil {
-		return err
-	}
-	if purge {
-		if err := os.RemoveAll(filepath.Join(b.s.opts.StateDir, "folders", folderID)); err != nil {
-			return fmt.Errorf("node: purge folder state: %w", err)
-		}
-	}
-	return nil
+	return b.s.requestReload(ctx)
 }

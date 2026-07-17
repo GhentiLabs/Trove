@@ -9,10 +9,16 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"time"
 )
 
 // SocketName is the control socket's file name inside the state dir.
 const SocketName = "control.sock"
+
+// controlTimeout bounds a single control call so the CLI never hangs indefinitely on a
+// daemon whose reload stalls. It is generous: a mutation only rebuilds the sync stack
+// (opening the per-folder stores), it does not rescan content.
+const controlTimeout = 60 * time.Second
 
 // SocketPath is the control socket path for a state dir.
 func SocketPath(stateDir string) string {
@@ -85,6 +91,8 @@ func (c *Client) Remove(ctx context.Context, folderID string, purge bool) error 
 }
 
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
