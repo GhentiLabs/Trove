@@ -6,7 +6,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/fd/go-nat v1.0.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/klauspost/compress v1.18.6
+	github.com/klauspost/compress v1.21.0
 	github.com/libp2p/zeroconf/v2 v2.2.0
 	github.com/prometheus/client_golang v1.23.2
 	github.com/quic-go/quic-go v0.60.0
